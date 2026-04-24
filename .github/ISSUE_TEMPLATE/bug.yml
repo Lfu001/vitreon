@@ -1,0 +1,62 @@
+name: "🐛 Bug"
+description: "バグの報告"
+labels: ["type:bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Vitreonで発生した不具合を報告してください。可能な限り再現手順を明確に記述してください。
+        対象Crateや深刻度は `crate:*` / `severity:*` ラベルで管理します。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "概要"
+      description: "どのような不具合が発生したかを簡潔に記述してください。"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "再現手順"
+      description: "不具合を再現するための最小手順を記述してください。"
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期待される動作"
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: "実際の動作"
+      description: "エラーメッセージやログがあれば貼り付けてください。"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: "環境情報"
+      description: "OS、Rustのバージョン、コミットハッシュなどを記述してください。"
+      value: |
+        - OS:
+        - Rust version (`rustc --version`):
+        - Commit / Branch:
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: "備考"
+      description: "関連Issue、再現コード、スクリーンショット等があれば記述してください。"

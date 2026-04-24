@@ -1,0 +1,57 @@
+name: "✨ Feature"
+description: "新機能の実装や機能拡張の提案"
+labels: ["type:feature"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Vitreonへの新機能追加リクエストです。
+        対象Crateや領域は `crate:*` / `area:*` ラベルで、開発フェーズはマイルストーンで管理してください。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "概要"
+      description: "何を実現したいかを簡潔に記述してください。"
+      placeholder: "例: Pagerに mmap ベースのページ読み込みを実装する"
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: "動機 / 背景"
+      description: "なぜこの機能が必要なのか、どの設計ドキュメントや課題に由来するかを記述してください。"
+      placeholder: |
+        - どのような問題を解決するか
+        - 現状の制約
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: "設計メモ / 関連ドキュメント"
+      description: "関連するADRやDesign Docへのリンク、実装方針、API草案などを記述してください。"
+      placeholder: |
+        - 関連ADR: docs/adr/0003-hybrid-storage-safetensors-sqlite.md
+        - 関連Design: docs/design/storage/file-format.md
+        - 実装方針のメモ
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "完了条件 (Definition of Done)"
+      description: "この機能が『完成した』と判断できる条件をチェックリスト形式で記述してください。"
+      value: |
+        - [ ]
+        - [ ] テストが追加されている
+        - [ ] ドキュメント（ADR / Design）が必要に応じて更新されている
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: "備考"
+      description: "その他、検討事項や未決定事項があれば記述してください。"
