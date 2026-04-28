@@ -1,0 +1,11 @@
+[package]
+name = "vitreon-core"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+description = "Vitreon storage engine core library."
+
+[lints]
+workspace = true
+
+[dependencies]

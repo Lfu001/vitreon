@@ -1,0 +1,11 @@
+[package]
+name = "vitreon-client"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+description = "Vitreon client SDK."
+
+[lints]
+workspace = true
+
+[dependencies]
