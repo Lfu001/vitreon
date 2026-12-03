@@ -1,0 +1,3 @@
+name: vitreon-harness
+version: 0.1.0
+targets: [codex, antigravity]

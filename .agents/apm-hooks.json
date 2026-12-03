@@ -1,0 +1,23 @@
+{
+  "PreToolUse": [
+    {
+      "matcher": "^spawn_agent$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "node scripts/blind-review-hook.mjs",
+          "timeout": 5
+        }
+      ],
+      "_apm_source": "_local/vitreon-harness"
+    }
+  ],
+  "SessionStart": [
+    {
+      "type": "command",
+      "command": "node scripts/resume-work.mjs",
+      "timeout": 5,
+      "_apm_source": "_local/vitreon-harness"
+    }
+  ]
+}

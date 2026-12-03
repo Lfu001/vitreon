@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+const repo = new URL('../', import.meta.url);
+const read = (path) => readFileSync(new URL(path, repo), 'utf8');
+const markdownFiles = (directory) => globSync('**/*.md', { cwd: new URL(directory, repo) }).sort();
+
+test('both client configurations call the shared startup hook', () => {
+  const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.SessionStart[0].hooks;
+  const codex = JSON.parse(read('.codex/hooks.json')).hooks.SessionStart[0].hooks;
+  const antigravity = JSON.parse(read('.agents/hooks.json')).apm.SessionStart;
+  assert.deepEqual(codex, source);
+  assert.deepEqual(antigravity, source);
+});
+
+test('Codex deploys the blind-review rewrite for spawn_agent', () => {
+  const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.PreToolUse;
+  const codex = JSON.parse(read('.codex/hooks.json')).hooks.PreToolUse;
+  assert.deepEqual(codex, source);
+  assert.equal(source[0].matcher, '^spawn_agent$');
+  assert.equal(source[0].hooks[0].command, 'node scripts/blind-review-hook.mjs');
+});
+
+test('the deployed skills match their APM sources', () => {
+  const sources = markdownFiles('.apm/skills/');
+  const deployed = markdownFiles('.agents/skills/');
+  assert.deepEqual(deployed, sources);
+  for (const path of sources) {
+    assert.equal(read(`.agents/skills/${path}`), read(`.apm/skills/${path}`), path);
+  }
+});
+
+test('the review selector requires every verdict and publishes only confirmed findings', () => {
+  const headSha = 'a'.repeat(40);
+  const confirmed = {
+    id: 'proved', headSha, status: 'CONFIRMED', evidence: 'The test reaches the return branch.',
+    path: 'src/lib.rs', line: 12, requirement: 'VT-01', trigger: 'Empty input',
+    expected: 'Return a validation error.', actual: 'Return an empty result.',
+  };
+  const unverified = {
+    id: 'blocked', headSha, status: 'UNVERIFIED', evidence: 'The required platform was unavailable.',
+  };
+  const refuted = {
+    id: 'ruled-out', headSha, status: 'REFUTED', evidence: 'The caller rejects the input.',
+  };
+  const verdicts = [confirmed, unverified, refuted];
+  const candidateIds = verdicts.map(({ id }) => id);
+  const run = (results) => spawnSync(process.execPath, ['scripts/select-review-findings.mjs'], {
+    cwd: repo, input: JSON.stringify({ headSha, candidateIds, verdicts: results }), encoding: 'utf8',
+  });
+
+  const report = run(verdicts);
+  assert.equal(report.status, 0, report.stderr);
+  assert.deepEqual(JSON.parse(report.stdout), { headSha, findings: [confirmed], unverified: [unverified] });
+  for (const [results, message] of [
+    [[confirmed, unverified], /Missing verdicts/],
+    [[...verdicts, confirmed], /duplicate verdict/],
+    [[{ ...confirmed, headSha: 'b'.repeat(40) }, unverified, refuted], /matching commit/],
+    [[{ ...confirmed, evidence: ' ' }, unverified, refuted], /and evidence/],
+  ]) {
+    const error = run(results);
+    assert.equal(error.status, 1);
+    assert.equal(error.stdout, '');
+    assert.match(error.stderr, message);
+  }
+});
+
+test('the handoff hook reports presence without returning the handoff contents', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'vitreon-hook-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  mkdirSync(join(root, 'scripts'));
+  const script = join(root, 'scripts', 'resume-work.mjs');
+  copyFileSync(new URL('scripts/resume-work.mjs', repo), script);
+
+  const run = (event) => execFileSync(process.execPath, [script], {
+    input: JSON.stringify(event), encoding: 'utf8',
+  });
+
+  const codex = { cwd: root, hook_event_name: 'SessionStart', source: 'resume' };
+  const antigravity = { workspacePaths: [root], conversationId: 'test' };
+  assert.equal(run(codex), '');
+  assert.equal(run(antigravity), '');
+
+  writeFileSync(join(root, '.vitreon-handoff.md'), 'private handoff content');
+  const codexOutput = JSON.parse(run(codex)).hookSpecificOutput;
+  const antigravityOutput = JSON.parse(run(antigravity)).injectSteps[0].systemMessage;
+  assert.equal(codexOutput.hookEventName, 'SessionStart');
+  assert.match(codexOutput.additionalContext, /\.vitreon-handoff\.md/);
+  assert.doesNotMatch(codexOutput.additionalContext, /private handoff content/);
+  assert.equal(antigravityOutput.systemMessage, codexOutput.additionalContext);
+});
+
+function hasAnchor(text, fragment) {
+  const heading = (title) => title.trim().toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s/g, '-');
+
+  return [...text.matchAll(/^#{1,6}\s+(.+)$/gm)].some((match) => heading(match[1]) === fragment)
+    || [...text.matchAll(/\bid=["']([^"']+)["']/g)].some((match) => match[1] === fragment);
+}
+
+test('local links in the active harness guidance resolve', () => {
+  const documents = [
+    'AGENTS.md',
+    ...markdownFiles('docs/development/').map((path) => `docs/development/${path}`),
+    ...markdownFiles('.agents/skills/').map((path) => `.agents/skills/${path}`),
+  ];
+  for (const document of documents) {
+    const from = new URL(document, repo);
+    for (const [, path] of read(document).matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
+      const target = new URL(path, from);
+      if (target.protocol !== 'file:') continue;
+      assert.ok(existsSync(target), `${document}: missing target ${path}`);
+      if (target.hash) {
+        const fragment = decodeURIComponent(target.hash.slice(1));
+        assert.ok(hasAnchor(readFileSync(target, 'utf8'), fragment), `${document}: missing anchor ${path}`);
+      }
+    }
+  }
+});

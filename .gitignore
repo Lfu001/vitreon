@@ -1,2 +1,7 @@
 /target
 **/*.rs.bk
+
+/.vitreon-handoff.md
+
+# APM dependencies
+apm_modules/
