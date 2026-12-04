@@ -1,0 +1,417 @@
+//! Derive macros for Vitreon's typed schemas, tables, and parameters.
+
+use std::{
+    collections::{HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+};
+
+use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Ident, Span, TokenStream as Tokens, TokenTree};
+use quote::{ToTokens, format_ident, quote};
+use syn::{
+    Data, DeriveInput, Error, Field, Fields, FieldsNamed, Result, ext::IdentExt, parse_macro_input,
+};
+
+#[proc_macro_derive(Table, attributes(vitreon))]
+pub fn table(input: TokenStream) -> TokenStream {
+    expand(parse_macro_input!(input), expand_table)
+}
+
+#[proc_macro_derive(Schema)]
+pub fn schema(input: TokenStream) -> TokenStream {
+    expand(parse_macro_input!(input), expand_schema)
+}
+
+#[proc_macro_derive(Params)]
+pub fn params(input: TokenStream) -> TokenStream {
+    expand(parse_macro_input!(input), expand_params)
+}
+
+fn expand(
+    input: DeriveInput,
+    derive: fn(&DeriveInput, &FieldsNamed, &Tokens) -> Result<Tokens>,
+) -> TokenStream {
+    named_fields(&input)
+        .and_then(|fields| {
+            let vitreon = vitreon_path(&input.ident)?;
+            derive(&input, fields, &vitreon)
+        })
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn vitreon_path(at: &Ident) -> Result<Tokens> {
+    match crate_name("vitreon").map_err(|error| Error::new(at.span(), error.to_string()))? {
+        FoundCrate::Itself => Ok(quote!(::vitreon)),
+        FoundCrate::Name(name) => {
+            let name = Ident::new_raw(&name, Span::call_site());
+            Ok(quote!(::#name))
+        }
+    }
+}
+
+fn named_fields(input: &DeriveInput) -> Result<&FieldsNamed> {
+    if !input.generics.params.is_empty() {
+        return Err(Error::new_spanned(&input.generics, "use a concrete struct"));
+    }
+    if let Data::Struct(data) = &input.data
+        && let Fields::Named(fields) = &data.fields
+    {
+        return Ok(fields);
+    }
+    Err(Error::new_spanned(
+        &input.ident,
+        "use a struct with named fields",
+    ))
+}
+
+// Rust treats a parameter name as a constant pattern if a same-named constant
+// is in scope. Local functions shadow those constants wherever we bind an
+// argument. Keep caller-supplied type expressions outside these blocks.
+fn binding_scope(guards: &[&Ident], body: Tokens) -> Tokens {
+    quote! {{
+        #(#[allow(dead_code)] fn #guards() {})*
+        #body
+    }}
+}
+
+struct HelperNames {
+    owner: String,
+    fingerprint: u64,
+    used: HashSet<String>,
+}
+
+impl HelperNames {
+    fn new(input: &DeriveInput) -> Self {
+        let tokens = input.to_token_stream();
+        let mut hasher = DefaultHasher::new();
+        tokens.to_string().hash(&mut hasher);
+        let mut used = HashSet::new();
+        collect_identifiers(tokens, &mut used);
+        Self {
+            owner: input.ident.unraw().to_string(),
+            fingerprint: hasher.finish(),
+            used,
+        }
+    }
+
+    fn fresh(&mut self, purpose: &str) -> Ident {
+        // Use input-specific names, including for types emitted into an
+        // anonymous const. Reserve names that appear in caller tokens.
+        let stem = format!("__Vitreon{}{purpose}{:016x}", self.owner, self.fingerprint);
+        let mut name = stem.clone();
+        let mut index = 0;
+        while !self.used.insert(name.clone()) {
+            index += 1;
+            name = format!("{stem}N{index}");
+        }
+        format_ident!("{name}")
+    }
+}
+
+fn collect_identifiers(tokens: Tokens, identifiers: &mut HashSet<String>) {
+    for item in tokens {
+        match item {
+            TokenTree::Ident(ident) => {
+                identifiers.insert(ident.unraw().to_string());
+            }
+            TokenTree::Group(group) => collect_identifiers(group.stream(), identifiers),
+            _ => {}
+        }
+    }
+}
+
+struct FieldTypes {
+    name: Ident,
+    items: Vec<Ident>,
+}
+
+impl FieldTypes {
+    fn new(name: Ident, count: usize) -> Self {
+        Self {
+            name,
+            items: (0..count)
+                .map(|index| format_ident!("Field{index}"))
+                .collect(),
+        }
+    }
+
+    fn implement(&self, owner: &Ident, fields: &FieldsNamed, vitreon: &Tokens) -> Tokens {
+        let name = &self.name;
+        let items = &self.items;
+        let types = fields.named.iter().map(|field| &field.ty);
+
+        // Expand field types as associated types on the original owner. Even
+        // a type macro referring to Self then sees the original struct.
+        quote! {
+            trait #name {
+                #(type #items: #vitreon::Scalar;)*
+            }
+
+            impl #name for #owner {
+                #(type #items = #types;)*
+            }
+        }
+    }
+
+    fn get(&self, owner: &Ident, index: usize) -> Tokens {
+        let name = &self.name;
+        let item = &self.items[index];
+        quote!(<#owner as #name>::#item)
+    }
+}
+
+fn has_primary_key(field: &Field) -> Result<bool> {
+    let mut primary_key = false;
+    for attr in field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("vitreon"))
+    {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("primary_key") {
+                return Err(meta.error("expected primary_key"));
+            }
+            if primary_key {
+                return Err(meta.error("duplicate primary_key"));
+            }
+            primary_key = true;
+            Ok(())
+        })?;
+    }
+    Ok(primary_key)
+}
+
+fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> Result<Tokens> {
+    let table = &input.ident;
+    let columns_type = format_ident!("{table}Columns");
+    let visibility = &input.vis;
+    let columns_doc = format!("Typed columns of `{table}`.");
+    let mut helpers = HelperNames::new(input);
+    let types = FieldTypes::new(helpers.fresh("ColumnTypes"), fields.named.len());
+    let type_impl = types.implement(table, fields, vitreon);
+
+    let row = Ident::new("__vitreon_row", Span::mixed_site());
+    let value = Ident::new("__vitreon_value", Span::mixed_site());
+    let projection = Ident::new("__vitreon_projection", Span::mixed_site());
+    let mut shortcuts = Vec::new();
+    let mut column_fields = Vec::new();
+    let mut column_values = Vec::new();
+    let mut names = Vec::new();
+    let mut key_names = Vec::new();
+    let mut key_fields = Vec::new();
+    for (index, field) in fields.named.iter().enumerate() {
+        let name = field.ident.as_ref().unwrap();
+        let vis = &field.vis;
+        let field_type = types.get(table, index);
+        let column_doc = format!("The `{name}` column.");
+        let column = binding_scope(
+            &[&row, &value],
+            quote! {
+                #vitreon::Column::__new(
+                    |#row: &#table| &#row.#name,
+                    |#row, #value| #row.#name = #value,
+                )
+            },
+        );
+        if has_primary_key(field)? {
+            key_names.push(name);
+            key_fields.push(quote!(#name: #field_type,));
+        }
+        names.push(name);
+        column_fields.push(quote! {
+            #[doc = #column_doc]
+            #vis #name: #vitreon::Column<#table, #field_type>,
+        });
+        column_values.push(quote!(#name: #column,));
+        // The explicit columns() form also works for names used by methods.
+        if !matches!(
+            name.unraw().to_string().as_str(),
+            "columns" | "insert" | "layout" | "select" | "update"
+        ) {
+            shortcuts.push(quote! {
+                #[allow(non_upper_case_globals)]
+                #[doc = #column_doc]
+                #vis const #name: #vitreon::Column<Self, #field_type> = #column;
+            });
+        }
+    }
+    let key_name = helpers.fresh("PrimaryKey");
+    let (key_definition, key_type, key_value) = if key_names.is_empty() {
+        (quote!(), quote!(()), quote!(::core::option::Option::None))
+    } else {
+        (
+            quote! {
+                #[derive(::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
+                pub struct #key_name {
+                    #(#key_fields)*
+                }
+            },
+            quote!(#key_name),
+            quote! {
+                ::core::option::Option::Some(#key_name {
+                    #(#key_names: ::core::clone::Clone::clone(&self.#key_names),)*
+                })
+            },
+        )
+    };
+
+    let selection = binding_scope(
+        &[&projection],
+        quote! {
+            impl #table {
+                /// Select typed columns from this table.
+                pub fn select<P: #vitreon::Projection<Self>>(
+                    #projection: P,
+                ) -> #vitreon::Select<Self, P::Row> {
+                    #vitreon::Select::__new(#projection)
+                }
+            }
+        },
+    );
+    Ok(quote! {
+        #[doc = #columns_doc]
+        #visibility type #columns_type = <#table as #vitreon::Table>::Columns;
+
+        const _: () = {
+            #type_impl
+            #key_definition
+
+            // The private trait only resolves the field types. Field
+            // visibility still follows the user's declaration.
+            #[allow(private_interfaces)]
+            pub struct #columns_type {
+                #(#column_fields)*
+            }
+
+            impl #vitreon::Table for #table {
+                type Columns = #columns_type;
+                type PrimaryKey = #key_type;
+
+                fn __primary_key(&self) -> ::core::option::Option<Self::PrimaryKey> {
+                    #key_value
+                }
+
+                fn __clone_row(&self) -> Self {
+                    Self { #(#names: ::core::clone::Clone::clone(&self.#names),)* }
+                }
+            }
+
+            #[allow(private_interfaces)]
+            impl #table {
+                #(#shortcuts)*
+
+                /// Return typed references to all columns of this table.
+                pub fn columns() -> #columns_type {
+                    #columns_type { #(#column_values)* }
+                }
+
+                /// Start an insert into this table.
+                pub fn insert() -> #vitreon::InsertBuilder<Self> {
+                    #vitreon::InsertBuilder::__new()
+                }
+
+                /// Start an update of this table.
+                pub fn update() -> #vitreon::Update<Self> {
+                    #vitreon::Update::__new()
+                }
+            }
+
+            const _: () = #selection;
+        };
+    })
+}
+
+fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> Result<Tokens> {
+    let name = &input.ident;
+    let tables = fields.named.iter().map(|field| &field.ty);
+    Ok(quote! {
+        impl #vitreon::Schema for #name {
+            fn __table_ids() -> &'static [::core::any::TypeId] {
+                const { &[#(#vitreon::__table_id::<#tables>(),)*] }
+            }
+        }
+    })
+}
+
+fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> Result<Tokens> {
+    let owner = &input.ident;
+    let slots = format_ident!("{owner}Slots");
+    let vis = &input.vis;
+    let mut helpers = HelperNames::new(input);
+    let types = FieldTypes::new(helpers.fresh("ParameterTypes"), fields.named.len());
+    let type_impl = types.implement(owner, fields, vitreon);
+    let params = Ident::new("__vitreon_params", Span::mixed_site());
+    let layout = Ident::new("__vitreon_layout", Span::mixed_site());
+    let mut slot_fields = Vec::new();
+    let mut initializers = Vec::new();
+    let mut names = Vec::new();
+
+    for (index, field) in fields.named.iter().enumerate() {
+        let name = field.ident.as_ref().unwrap();
+        let vis = &field.vis;
+        let field_type = types.get(owner, index);
+        let slot_doc = format!("The `{name}` parameter.");
+        slot_fields.push(quote! {
+            #[doc = #slot_doc]
+            #vis #name: #vitreon::Param<#field_type>,
+        });
+        initializers.push(quote! {
+            #name: #vitreon::Param::__new::<Self>(
+                |#params| &#params.downcast_ref::<Self>()
+                    .expect("parameter layout validated").#name
+            ),
+        });
+        names.push(name);
+    }
+    let slots_doc = format!("Typed parameter references for `{owner}`.");
+    let inserts = binding_scope(
+        &[&params, &layout],
+        quote! {
+            impl #vitreon::Params for #owner {
+                type Slots = #slots;
+
+                fn __slots() -> Self::Slots {
+                    #slots { #(#initializers)* }
+                }
+            }
+
+            impl #vitreon::InsertSlots<#owner> for #slots {
+                fn __validate_layout(
+                    &self,
+                    #layout: ::core::any::TypeId,
+                ) -> ::core::result::Result<(), #vitreon::PrepareError> {
+                    #(self.#names.__validate_layout(#layout)?;)*
+                    ::core::result::Result::Ok(())
+                }
+
+                fn __row(&self, #params: &dyn ::core::any::Any) -> #owner {
+                    #owner { #(#names: self.#names.__get(#params),)* }
+                }
+            }
+        },
+    );
+    Ok(quote! {
+        #[doc = #slots_doc]
+        #vis type #slots = <#owner as #vitreon::Params>::Slots;
+
+        const _: () = {
+            #type_impl
+
+            #[allow(private_interfaces)]
+            pub struct #slots {
+                #(#slot_fields)*
+            }
+
+            impl #owner {
+                /// Return the layout for binding this parameter struct.
+                pub fn layout() -> #vitreon::ParamLayout<Self> {
+                    #vitreon::ParamLayout::new()
+                }
+            }
+
+            const _: () = #inserts;
+        };
+    })
+}

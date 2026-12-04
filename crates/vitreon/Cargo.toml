@@ -1,0 +1,8 @@
+[package]
+name = "vitreon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror = "2"
+vitreon-derive = { path = "../vitreon-derive" }

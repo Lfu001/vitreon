@@ -1,0 +1,82 @@
+use std::{any::TypeId, hash::Hash, marker::PhantomData};
+
+// These types use exact identities at runtime, so their type parameters cannot be coerced.
+pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
+
+/// A database's table set. Implement with [`derive(Schema)`](crate::Schema)
+/// on a concrete struct whose field types implement [`Table`].
+pub trait Schema: Send + Sync + 'static {
+    #[doc(hidden)]
+    fn __table_ids() -> &'static [TypeId];
+}
+
+/// A row type. Implement with [`derive(Table)`](crate::Table) on a concrete
+/// struct with named scalar fields. Mark primary key columns with
+/// `#[vitreon(primary_key)]`.
+///
+/// Every column is available through the derived `columns()` method. Columns
+/// whose names are distinct from the generated methods also have shortcuts
+/// such as `Stock::sku`.
+pub trait Table: Sized + Send + Sync + 'static {
+    #[doc(hidden)]
+    type Columns;
+
+    #[doc(hidden)]
+    type PrimaryKey: Eq + Hash + Send + Sync;
+
+    #[doc(hidden)]
+    fn __primary_key(&self) -> Option<Self::PrimaryKey>;
+
+    #[doc(hidden)]
+    fn __clone_row(&self) -> Self;
+}
+
+#[doc(hidden)]
+pub const fn __table_id<T: Table>() -> TypeId {
+    TypeId::of::<T>()
+}
+
+/// The named inputs of a pipeline. Implement with [`derive(Params)`](crate::Params)
+/// on a concrete struct with scalar fields. Use `()` for a pipeline with no inputs.
+pub trait Params: Sized + Send + Sync + 'static {
+    /// Parameter references with the same names and scalar types as the inputs.
+    type Slots;
+
+    #[doc(hidden)]
+    fn __slots() -> Self::Slots;
+}
+
+impl Params for () {
+    type Slots = ();
+
+    fn __slots() -> Self::Slots {}
+}
+
+/// The input layout a pipeline uses to prepare and bind its parameters.
+pub struct ParamLayout<P>(Invariant<P>);
+
+impl<P: Params> ParamLayout<P> {
+    /// Construct the layout for `P`.
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+
+    /// Get references to the parameters for use in an operation.
+    pub fn slots(&self) -> P::Slots {
+        P::__slots()
+    }
+}
+
+impl<P: Params> Default for ParamLayout<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P> Clone for ParamLayout<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for ParamLayout<P> {}

@@ -1,0 +1,14 @@
+[package]
+name = "vitreon-acceptance"
+version.workspace = true
+edition.workspace = true
+publish = false
+autotests = false
+
+[dev-dependencies]
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+db = { package = "vitreon", path = "../vitreon" }
+
+[[test]]
+name = "typed_operations"
+path = "tests/typed_operations.rs"
