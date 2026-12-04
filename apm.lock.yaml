@@ -31,7 +31,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:93614adf0ab62dad34dd9e166bc4e24df509eeba0fa5431211dc0fdab59c2053
+  content_hash: sha256:f6928bf95dd1334f7383873dc0f09bbbb81039a57e983432031b6699a4da7667
 - kind: project-relative
   target: antigravity
   value: .agents/skills/coordinate-vitreon/references/assignment.md
@@ -85,7 +85,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:c623c06941efca4a4d77745fbe9997b1eb37aaa9769932cb6a8b4f4d052550e7
+  content_hash: sha256:7a9fe2a5d80d667019c419154aff20886a8356b12c7145bdd130495de4050e98
 - kind: project-relative
   target: antigravity
   value: .agents/skills/implement-vitreon/references/blind-review.md
@@ -148,11 +148,11 @@ local_deployed_files:
 - .agents/skills/review-vitreon/references/verify.md
 local_deployed_file_hashes:
   .agents/rules/development.md: sha256:66eec144ef2095e831c15cf43adec1429673940c986b0c1295b992a040e3dfa8
-  .agents/skills/coordinate-vitreon/SKILL.md: sha256:93614adf0ab62dad34dd9e166bc4e24df509eeba0fa5431211dc0fdab59c2053
+  .agents/skills/coordinate-vitreon/SKILL.md: sha256:f6928bf95dd1334f7383873dc0f09bbbb81039a57e983432031b6699a4da7667
   .agents/skills/coordinate-vitreon/references/assignment.md: sha256:6c8ade672aa044ac621376377be5b1e913717931be63536ea8487b5d7efbcd64
   .agents/skills/coordinate-vitreon/references/merge.md: sha256:df2f736060ffef1e39c4420fc0bf40f9e4ecc6d76e5174b5eaf659e05af63374
   .agents/skills/dispatch-antigravity/SKILL.md: sha256:f753cb1e977199965aee5e3216203cc6ef37dde6676b402184f5036a3e15f73e
-  .agents/skills/implement-vitreon/SKILL.md: sha256:c623c06941efca4a4d77745fbe9997b1eb37aaa9769932cb6a8b4f4d052550e7
+  .agents/skills/implement-vitreon/SKILL.md: sha256:7a9fe2a5d80d667019c419154aff20886a8356b12c7145bdd130495de4050e98
   .agents/skills/implement-vitreon/references/blind-review.md: sha256:0a43280bfd1ea4f086b4bb3d0fafd8b264001db9d5748dd84d4c819a0a065000
   .agents/skills/review-vitreon/SKILL.md: sha256:9fe6eacc2fb42270ee35b206f0d4cac8f4d36594b7c92fcfd79e39dc48d472ea
   .agents/skills/review-vitreon/references/results.md: sha256:4397ebe7c100945001da9637115a9e8162f27ab6e5e5897ebc1ff83d68cca73b

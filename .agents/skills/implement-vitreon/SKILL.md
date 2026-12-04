@@ -11,4 +11,6 @@ Use the assigned worktree and editing scope. Preserve concurrent changes and exe
 
 For work that spans sessions, use the [handoff instructions](../../../docs/development/handoff.md). Record why any required test could not run.
 
-When the candidate is ready, follow the [blind review handoff](references/blind-review.md). After repairs, request a fresh review for the new SHA with the same assignment. Return completion only after the review gate accepts the passing receipt. Send the coordinator the candidate SHA, status, receipt location, and any dependency or specification decision that needs their attention.
+Open the pull request against `main` and keep it updated as you repair review findings or CI failures. Follow the [blind review handoff](references/blind-review.md). After repairs, request a fresh review for the new SHA with the same assignment and verify that PR CI passes on that SHA.
+
+Once the review gate accepts the passing receipt and PR CI passes for the same PR head SHA, send the coordinator the PR number, candidate SHA, and receipt location. Raise dependency or specification decisions that need the coordinator before proceeding with the affected work.
