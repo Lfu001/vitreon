@@ -1,12 +1,8 @@
-use std::{
-    any::{Any, TypeId},
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{any::TypeId, marker::PhantomData, sync::Arc};
 
 use crate::{
-    BindError, ExecutionError, ParamLayout, Params, PrepareError, Schema, database::Data,
-    schema::Invariant,
+    BindError, EncodedParams, ExecutionError, ParamLayout, Params, PrepareError, Schema,
+    database::Data, schema::Invariant,
 };
 
 /// A logical operation and the layout for its bound inputs.
@@ -37,8 +33,8 @@ impl<S: Schema> Pipeline<S> {
 
 /// A pipeline validated for a particular database.
 pub struct Prepared<S, P, O> {
-    database: Arc<()>,
-    operation: Arc<O>,
+    pub(crate) database: Arc<()>,
+    pub(crate) operation: Arc<O>,
     types: Invariant<(S, P)>,
 }
 
@@ -51,12 +47,15 @@ impl<S, P: Params, O: Operation> Prepared<S, P, O> {
         }
     }
 
-    /// Supply the parameter values for one use of the pipeline.
+    /// Capture the parameter values for one use of the pipeline.
+    ///
+    /// Binding copies the scalar values. The original input is dropped when
+    /// binding returns, while the captured values are reused on every attempt.
     pub fn bind(&self, params: P) -> Result<Bound<S, P, O>, BindError> {
         Ok(Bound {
             database: self.database.clone(),
             operation: self.operation.clone(),
-            params,
+            params: params.__encode_params()?,
             types: PhantomData,
         })
     }
@@ -66,7 +65,7 @@ impl<S, P: Params, O: Operation> Prepared<S, P, O> {
 pub struct Bound<S, P, O> {
     pub(crate) database: Arc<()>,
     pub(crate) operation: Arc<O>,
-    pub(crate) params: P,
+    pub(crate) params: EncodedParams,
     types: Invariant<(S, P)>,
 }
 
@@ -95,10 +94,10 @@ pub(crate) mod sealed {
     }
 
     pub trait Read<R>: Operation {
-        fn execute(&self, data: &Data, params: &dyn Any) -> Result<Vec<R>, ExecutionError>;
+        fn execute(&self, data: &Data, params: &EncodedParams) -> Result<Vec<R>, ExecutionError>;
     }
 
     pub trait Write<R>: Operation {
-        fn execute(&self, data: &mut Data, params: &dyn Any) -> Result<R, ExecutionError>;
+        fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<R, ExecutionError>;
     }
 }

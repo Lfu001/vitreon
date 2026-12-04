@@ -1,6 +1,9 @@
 use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
-use crate::{Constraints, SchemaError};
+use crate::{
+    BindError, Constraints, EncodedParams, EncodedRow, EncodedScalar, Param, ScalarValue,
+    SchemaError,
+};
 
 // These types use exact identities at runtime, so their type parameters cannot be coerced.
 pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
@@ -59,6 +62,14 @@ pub trait Table: Sized + Send + Sync + 'static {
 
     #[doc(hidden)]
     fn __clone_row(&self) -> Self;
+
+    #[doc(hidden)]
+    const __PRIMARY_KEY_POSITIONS: &'static [usize] = &[];
+
+    #[doc(hidden)]
+    fn __encode_row(&self) -> Result<EncodedRow, BindError> {
+        Err(BindError::MissingEncoding)
+    }
 }
 
 #[doc(hidden)]
@@ -79,12 +90,39 @@ pub trait Params: Sized + Send + Sync + 'static {
     fn __invalid_type() -> Option<&'static str> {
         None
     }
+
+    #[doc(hidden)]
+    fn __encode_params(&self) -> Result<EncodedParams, BindError> {
+        Err(BindError::MissingEncoding)
+    }
 }
 
 impl Params for () {
     type Slots = ();
 
     fn __slots() -> Self::Slots {}
+
+    fn __encode_params(&self) -> Result<EncodedParams, BindError> {
+        Ok(EncodedParams::Scalars(Vec::new()))
+    }
+}
+
+impl<V: ScalarValue> Params for V {
+    type Slots = Param<V>;
+
+    fn __slots() -> Self::Slots {
+        Param::__new::<Self>(0)
+    }
+
+    fn __invalid_type() -> Option<&'static str> {
+        (!V::__VALID_TYPE).then_some("value")
+    }
+
+    fn __encode_params(&self) -> Result<EncodedParams, BindError> {
+        Ok(EncodedParams::Scalars(vec![EncodedScalar::new(
+            self.clone(),
+        )]))
+    }
 }
 
 /// The input layout a pipeline uses to prepare and bind its parameters.

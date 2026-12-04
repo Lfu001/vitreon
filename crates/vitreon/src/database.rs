@@ -1,13 +1,13 @@
 use std::{
-    any::{Any, TypeId},
+    any::TypeId,
     collections::HashMap,
     marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
 use crate::{
-    BeginError, Constraints, CreateError, ExecutionError, OpenError, Operation, Params, Pipeline,
-    PrepareError, Prepared, Schema, Table, Transaction, schema::Invariant,
+    BeginError, Constraints, CreateError, EvalRow, ExecutionError, OpenError, Operation, Params,
+    Pipeline, PrepareError, Prepared, RetryPolicy, Schema, Table, Transaction, schema::Invariant,
 };
 
 /// The location and lifetime of an embedded database.
@@ -148,9 +148,21 @@ impl<S: Schema> Database<S> {
         ))
     }
 
-    /// Begin a transaction with a stable view of the database.
+    /// Begin a serializable transaction using the default [`RetryPolicy`].
     pub async fn begin(&self) -> Result<Transaction<S>, BeginError> {
-        Ok(Transaction::new(self.store.clone(), self.read_only))
+        self.begin_with_retry_policy(RetryPolicy::default()).await
+    }
+
+    /// Begin a serializable transaction with a custom retry limit.
+    pub async fn begin_with_retry_policy(
+        &self,
+        retry_policy: RetryPolicy,
+    ) -> Result<Transaction<S>, BeginError> {
+        Ok(Transaction::new(
+            self.store.clone(),
+            self.read_only,
+            retry_policy,
+        ))
     }
 }
 
@@ -178,7 +190,7 @@ impl Store {
 #[derive(Clone)]
 pub(crate) struct Data {
     constraints: Arc<Constraints>,
-    tables: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    tables: HashMap<TypeId, Arc<Vec<EvalRow>>>,
 }
 
 impl Data {
@@ -186,33 +198,14 @@ impl Data {
         self.constraints.validate_data(self, changed)
     }
 
-    pub(crate) fn rows<T: Table>(&self) -> &[T] {
+    pub(crate) fn rows<T: Table>(&self) -> &[EvalRow] {
         self.tables
             .get(&TypeId::of::<T>())
-            .map_or(&[], |rows| &rows.downcast_ref::<TableRows<T>>().unwrap().0)
+            .map_or(&[], |rows| rows.as_slice())
     }
 
-    pub(crate) fn rows_mut<T: Table>(&mut self) -> &mut Vec<T> {
-        let rows = self
-            .tables
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Arc::new(TableRows::<T>(Vec::new())));
-        if Arc::get_mut(rows).is_none() {
-            let copied = rows
-                .downcast_ref::<TableRows<T>>()
-                .unwrap()
-                .0
-                .iter()
-                .map(T::__clone_row)
-                .collect();
-            *rows = Arc::new(TableRows::<T>(copied));
-        }
-        Arc::get_mut(rows)
-            .unwrap()
-            .downcast_mut::<TableRows<T>>()
-            .map(|table| &mut table.0)
-            .unwrap()
+    pub(crate) fn rows_mut<T: Table>(&mut self) -> &mut Vec<EvalRow> {
+        let rows = self.tables.entry(TypeId::of::<T>()).or_default();
+        Arc::make_mut(rows)
     }
 }
-
-struct TableRows<T>(Vec<T>);

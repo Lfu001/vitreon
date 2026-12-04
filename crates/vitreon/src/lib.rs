@@ -4,7 +4,12 @@
 //! [`Database`]. Bind input values, record the bound operation in a
 //! [`CommandEncoder`], and submit its command buffer to a [`Transaction`].
 //! Read rows through their read ticket. Fetch write outputs using their write
-//! tickets after the transaction commits.
+//! tickets after the transaction commits. [`CommandEncoder::write_if`] uses a
+//! typed query to conditionally execute a write within the same attempt.
+//!
+//! Transactions are serializable. A conflicting attempt can be retried with
+//! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
+//! After successful [`Transaction::readback`], the application owns any retry.
 //!
 //! Queries use Rust's `Option<T>` for nullable columns and choose a null order
 //! for each nullable sort term. Use an explicit sort and enough tie-breakers
@@ -58,6 +63,7 @@ mod mutation;
 mod numeric;
 mod operation;
 mod query;
+mod row;
 mod scalar;
 mod schema;
 pub mod table;
@@ -79,9 +85,12 @@ pub use operation::{
     Bound, Operation, Pipeline, PipelineDescriptor, Prepared, ReadOperation, WriteOperation,
 };
 pub use query::{Projection, Query, Select};
+#[doc(hidden)]
+pub use row::{EncodedParams, EncodedRow, EncodedScalar, EvalRow};
 pub use scalar::{Date, Decimal, F64, Predicate, Scalar, ScalarValue, Timestamp, Uuid};
 pub use schema::{__table_id, ParamLayout, Params, Schema, Table};
 pub use transaction::{
-    CommandBuffer, CommandEncoder, Committed, ReadTicket, Rows, Transaction, WriteTicket,
+    CommandBuffer, CommandEncoder, Committed, ReadTicket, RetryPolicy, Rows, Transaction,
+    WriteTicket,
 };
 pub use vitreon_derive::{Params, Schema, Table};

@@ -10,26 +10,55 @@ use std::{
 };
 
 use crate::{
-    AbortCause, Bound, CommitError, ExecutionError, Params, ReadError, ReadOperation, RecordError,
-    SubmitError, TicketError, WriteOperation,
+    AbortCause, Bound, CommitError, EncodedParams, EncodedScalar, ExecutionError, Params,
+    Predicate, Prepared, ReadError, ReadOperation, RecordError, ScalarValue, SubmitError,
+    TicketError, WriteOperation,
     database::{Data, Store},
     schema::Invariant,
 };
 
-/// A transaction with a stable starting snapshot and its own submitted writes.
+/// The maximum number of automatic retries for a transaction.
+///
+/// The default allows three retries after the initial attempt. A policy of zero
+/// retries disables automatic replay. Retries apply to serialization conflicts
+/// before successful readback and do not repeat a transaction after an execution
+/// failure or an unknown commit outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_retries: u32,
+}
+
+impl RetryPolicy {
+    /// Set the maximum number of retries after the initial attempt.
+    pub const fn new(max_retries: u32) -> Self {
+        Self { max_retries }
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::new(3)
+    }
+}
+
+/// A serializable transaction. Each attempt sees one snapshot and its own writes.
+///
+/// Until a readback succeeds, a conflicting attempt can be discarded and the
+/// submitted commands rerun against a fresh snapshot. Readback gives the
+/// application control of any subsequent retry.
 pub struct Transaction<S> {
     store: Arc<Store>,
     base: Arc<Data>,
-    data: Data,
     context: Arc<RecordContext>,
-    reads: Results,
-    writes: Results,
+    attempt: Attempt,
+    replay: Option<Vec<Command>>,
+    retry_policy: RetryPolicy,
     aborted: Option<ExecutionError>,
     schema: Invariant<S>,
 }
 
 impl<S> Transaction<S> {
-    pub(crate) fn new(store: Arc<Store>, read_only: bool) -> Self {
+    pub(crate) fn new(store: Arc<Store>, read_only: bool, retry_policy: RetryPolicy) -> Self {
         let base = store.snapshot();
         Self {
             context: Arc::new(RecordContext {
@@ -37,11 +66,11 @@ impl<S> Transaction<S> {
                 next_id: AtomicU64::new(0),
                 read_only,
             }),
-            data: (*base).clone(),
+            attempt: Attempt::new(&base),
             base,
             store,
-            reads: HashMap::new(),
-            writes: HashMap::new(),
+            replay: Some(Vec::new()),
+            retry_policy,
             aborted: None,
             schema: PhantomData,
         }
@@ -56,7 +85,11 @@ impl<S> Transaction<S> {
         }
     }
 
-    /// Execute a command buffer once in its recorded order.
+    /// Execute a command buffer in its recorded order for the current attempt.
+    ///
+    /// A successful submission appends these commands to the transaction's
+    /// execution sequence. Automatic retry executes that sequence again with
+    /// the same bound parameters and newly evaluated reads and writes.
     ///
     /// Execution failure aborts the transaction. Earlier writes in an aborted
     /// transaction are discarded, including writes from earlier buffers.
@@ -68,24 +101,24 @@ impl<S> Transaction<S> {
             return Err(SubmitError::Aborted(cause.clone()));
         }
 
-        for command in buffer.recorded {
-            let result = match command.kind {
-                Kind::Read(read) => read(&self.data).map(|value| {
-                    self.reads.insert(command.id, value);
-                }),
-                Kind::Write(write) => write(&mut self.data).map(|value| {
-                    self.writes.insert(command.id, value);
-                }),
-            };
-            if let Err(cause) = result {
-                self.aborted = Some(cause.clone());
-                return Err(SubmitError::Aborted(cause));
-            }
+        if let Err(cause) = self.attempt.execute(&buffer.recorded) {
+            self.replay = None;
+            self.aborted = Some(cause.clone());
+            return Err(SubmitError::Aborted(cause));
+        }
+        if let Some(replay) = &mut self.replay {
+            replay.extend(buffer.recorded);
         }
         Ok(())
     }
 
     /// Retrieve the row stream for a submitted read on this transaction.
+    ///
+    /// A successful call disables automatic replay for the transaction, even
+    /// if the stream is empty or the application drops it without reading rows.
+    /// The rows describe the attempt at that command's position in the submitted
+    /// sequence. If a later conflict prevents commit, begin a fresh transaction
+    /// and repeat the read and any application decisions that depended on it.
     pub async fn readback<R: Send + Sync + 'static>(
         &mut self,
         ticket: ReadTicket<R>,
@@ -93,7 +126,8 @@ impl<S> Transaction<S> {
         if let Some(cause) = &self.aborted {
             return Err(ReadError::Aborted(cause.clone()));
         }
-        let rows: Vec<R> = resolve(&self.context, ticket.ticket, &mut self.reads)?;
+        let rows: Vec<R> = resolve(&self.context, ticket.ticket, &mut self.attempt.reads)?;
+        self.replay = None;
         Ok(Rows {
             rows: rows.into_iter(),
             tx: PhantomData,
@@ -101,17 +135,72 @@ impl<S> Transaction<S> {
     }
 
     /// Commit the writes and make their outputs available.
+    ///
+    /// On a serialization conflict, discard the attempt and start again from a
+    /// fresh snapshot if the retry policy permits it and no readback succeeded.
+    /// The returned write outputs come from the successful attempt.
     pub async fn commit(self) -> Result<Committed, CommitError> {
         if let Some(cause) = self.aborted {
             return Err(CommitError::NotCommitted(cause.into()));
         }
-        if !self.writes.is_empty() && !self.store.publish(&self.base, self.data) {
-            return Err(CommitError::NotCommitted(AbortCause::Conflict));
+        let mut base = self.base;
+        let mut attempt = self.attempt;
+        let max_retries = self.retry_policy.max_retries;
+        let mut retries_left = max_retries;
+        loop {
+            if attempt.writes.is_empty() || self.store.publish(&base, attempt.data) {
+                return Ok(Committed {
+                    context: self.context,
+                    writes: Mutex::new(attempt.writes),
+                });
+            }
+            let Some(replay) = &self.replay else {
+                return Err(CommitError::NotCommitted(AbortCause::Conflict));
+            };
+            if retries_left == 0 {
+                return Err(CommitError::NotCommitted(AbortCause::RetryLimitExceeded {
+                    max_retries,
+                }));
+            }
+            retries_left -= 1;
+            base = self.store.snapshot();
+            attempt = Attempt::new(&base);
+            attempt
+                .execute(replay)
+                .map_err(|cause| CommitError::NotCommitted(cause.into()))?;
         }
-        Ok(Committed {
-            context: self.context,
-            writes: Mutex::new(self.writes),
-        })
+    }
+}
+
+struct Attempt {
+    data: Data,
+    reads: Results,
+    writes: Results,
+}
+
+impl Attempt {
+    fn new(base: &Data) -> Self {
+        Self {
+            data: base.clone(),
+            reads: HashMap::new(),
+            writes: HashMap::new(),
+        }
+    }
+
+    fn execute(&mut self, commands: &[Command]) -> Result<(), ExecutionError> {
+        for command in commands {
+            match &command.kind {
+                Kind::Read(read) => {
+                    let value = read(&self.data)?;
+                    self.reads.insert(command.id, value);
+                }
+                Kind::Write(write) => {
+                    let value = write(&mut self.data)?;
+                    self.writes.insert(command.id, value);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -166,17 +255,83 @@ impl<S> CommandEncoder<S> {
         &mut self,
         bound: Bound<S, P, O>,
     ) -> Result<WriteTicket<O::Output>, RecordError> {
-        self.check_database(&bound.database)?;
-        if self.context.read_only {
-            return Err(RecordError::ReadOnly);
-        }
-
+        self.check_write(&bound.database)?;
         let write = Box::new(move |data: &mut Data| {
-            let value = bound.operation.execute(data, &bound.params)?;
-            for table in bound.operation.tables() {
-                data.validate(table)?;
-            }
+            execute_write(&*bound.operation, &bound.params, data).map(boxed)
+        });
+        Ok(WriteTicket {
+            ticket: self.record(Kind::Write(write))?,
+            output: PhantomData,
+        })
+    }
+
+    /// Record a write guarded by a bound Boolean query.
+    ///
+    /// Evaluate the query at this position in the command sequence during every
+    /// attempt. If any row is TRUE, execute the write and return `Some(output)`
+    /// after commit. If the query is empty or every row is FALSE or NULL, skip
+    /// the write and return `None`. An execution error in the query aborts the
+    /// transaction. Both operations must be prepared on the same database as
+    /// the transaction.
+    pub fn write_if<P, O, Q, R>(
+        &mut self,
+        condition: Bound<S, Q, R>,
+        bound: Bound<S, P, O>,
+    ) -> Result<WriteTicket<Option<O::Output>>, RecordError>
+    where
+        P: Params,
+        O: WriteOperation,
+        Q: Params,
+        R: ReadOperation,
+        R::Row: Predicate,
+    {
+        self.check_database(&condition.database)?;
+        self.check_write(&bound.database)?;
+        let write = Box::new(move |data: &mut Data| {
+            let rows = condition.operation.execute(data, &condition.params)?;
+            let value = if rows.into_iter().any(|row| row.__into_truth() == Some(true)) {
+                Some(execute_write(&*bound.operation, &bound.params, data)?)
+            } else {
+                None
+            };
             Ok(boxed(value))
+        });
+        Ok(WriteTicket {
+            ticket: self.record(Kind::Write(write))?,
+            output: PhantomData,
+        })
+    }
+
+    /// Record a write whose scalar parameter is calculated by a bound query.
+    ///
+    /// Prepare the write with a [`crate::ParamLayout`] for the query's scalar
+    /// type. On each attempt, evaluate the query at this position in the
+    /// command sequence and use its single row as the write parameter. A query
+    /// returning zero or multiple rows aborts with
+    /// [`ExecutionError::WriteSourceCardinality`]. A single NULL row supplies a
+    /// NULL value to the write. Both operations must belong to this database.
+    pub fn write_from<P, R, O>(
+        &mut self,
+        source: Bound<S, P, R>,
+        write: &Prepared<S, R::Row, O>,
+    ) -> Result<WriteTicket<O::Output>, RecordError>
+    where
+        P: Params,
+        R: ReadOperation,
+        R::Row: ScalarValue,
+        O: WriteOperation,
+    {
+        self.check_database(&source.database)?;
+        self.check_write(&write.database)?;
+        let operation = write.operation.clone();
+        let write = Box::new(move |data: &mut Data| {
+            let mut rows = source.operation.execute(data, &source.params)?;
+            if rows.len() != 1 {
+                return Err(ExecutionError::WriteSourceCardinality { actual: rows.len() });
+            }
+            let value = rows.pop().expect("the query returned one row");
+            let params = EncodedParams::Scalars(vec![EncodedScalar::new(value)]);
+            execute_write(&*operation, &params, data).map(boxed)
         });
         Ok(WriteTicket {
             ticket: self.record(Kind::Write(write))?,
@@ -198,6 +353,14 @@ impl<S> CommandEncoder<S> {
         } else {
             Err(RecordError::WrongDatabase)
         }
+    }
+
+    fn check_write(&self, database: &Arc<()>) -> Result<(), RecordError> {
+        self.check_database(database)?;
+        if self.context.read_only {
+            return Err(RecordError::ReadOnly);
+        }
+        Ok(())
     }
 
     fn record(&mut self, kind: Kind) -> Result<Ticket, RecordError> {
@@ -222,11 +385,23 @@ pub struct CommandBuffer {
 
 type Value = Box<dyn Any + Send + Sync>;
 type Results = HashMap<u64, Value>;
-type Read = Box<dyn FnOnce(&Data) -> Result<Value, ExecutionError> + Send>;
-type Write = Box<dyn FnOnce(&mut Data) -> Result<Value, ExecutionError> + Send>;
+type Read = Box<dyn Fn(&Data) -> Result<Value, ExecutionError> + Send>;
+type Write = Box<dyn Fn(&mut Data) -> Result<Value, ExecutionError> + Send>;
 
 fn boxed<T: Send + Sync + 'static>(value: T) -> Value {
     Box::new(value)
+}
+
+fn execute_write<O: WriteOperation>(
+    operation: &O,
+    params: &EncodedParams,
+    data: &mut Data,
+) -> Result<O::Output, ExecutionError> {
+    let value = operation.execute(data, params)?;
+    for table in operation.tables() {
+        data.validate(table)?;
+    }
+    Ok(value)
 }
 
 enum Kind {
@@ -277,6 +452,9 @@ pub struct Committed {
 
 impl Committed {
     /// Retrieve the output of a write in this transaction.
+    ///
+    /// Lookup errors only describe the supplied ticket. The transaction has
+    /// already committed and its writes remain applied.
     pub fn output<O: Send + Sync + 'static>(
         &self,
         ticket: WriteTicket<O>,

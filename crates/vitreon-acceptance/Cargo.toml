@@ -16,3 +16,7 @@ path = "tests/typed_operations.rs"
 [[test]]
 name = "relational"
 path = "tests/relational.rs"
+
+[[test]]
+name = "transaction_retries"
+path = "tests/transaction_retries.rs"

@@ -192,8 +192,6 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
     let types = FieldTypes::new(helpers.fresh("ColumnTypes"), fields.named.len());
     let type_impl = types.implement(table, fields, vitreon);
 
-    let row = Ident::new("__vitreon_row", Span::mixed_site());
-    let value = Ident::new("__vitreon_value", Span::mixed_site());
     let projection = Ident::new("__vitreon_projection", Span::mixed_site());
     let mut shortcuts = Vec::new();
     let mut column_fields = Vec::new();
@@ -201,25 +199,18 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
     let mut names = Vec::new();
     let mut key_names = Vec::new();
     let mut key_fields = Vec::new();
+    let mut key_positions = Vec::new();
     let mut column_types = Vec::new();
     for (index, field) in fields.named.iter().enumerate() {
         let name = field.ident.as_ref().unwrap();
         let vis = &field.vis;
         let field_type = types.get(table, index);
         let column_doc = format!("The `{name}` column.");
-        let column = binding_scope(
-            &[&row, &value],
-            quote! {
-                #vitreon::Column::__new(
-                    ::core::stringify!(#name),
-                    |#row: &#table| &#row.#name,
-                    |#row, #value| #row.#name = #value,
-                )
-            },
-        );
+        let column = quote!(#vitreon::Column::__new(::core::stringify!(#name), #index));
         if has_primary_key(field)? {
             key_names.push(name);
             key_fields.push(quote!(#name: #field_type,));
+            key_positions.push(index);
         }
         names.push(name);
         column_types.push(field_type.clone());
@@ -291,6 +282,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
             impl #vitreon::Table for #table {
                 type Columns = #columns_type;
                 type PrimaryKey = #key_type;
+                const __PRIMARY_KEY_POSITIONS: &'static [usize] = &[#(#key_positions,)*];
 
                 fn __primary_key(&self) -> ::core::option::Option<Self::PrimaryKey> {
                     #key_value
@@ -318,6 +310,12 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
 
                 fn __clone_row(&self) -> Self {
                     Self { #(#names: ::core::clone::Clone::clone(&self.#names),)* }
+                }
+
+                fn __encode_row(&self) -> ::core::result::Result<#vitreon::EncodedRow, #vitreon::BindError> {
+                    ::core::result::Result::Ok(::std::vec![#(
+                        #vitreon::EncodedScalar::new(::core::clone::Clone::clone(&self.#names)),
+                    )*])
                 }
             }
 
@@ -392,8 +390,6 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
     let mut helpers = HelperNames::new(input);
     let types = FieldTypes::new(helpers.fresh("ParameterTypes"), fields.named.len());
     let type_impl = types.implement(owner, fields, vitreon);
-    let params = Ident::new("__vitreon_params", Span::mixed_site());
-    let layout = Ident::new("__vitreon_layout", Span::mixed_site());
     let mut slot_fields = Vec::new();
     let mut initializers = Vec::new();
     let mut names = Vec::new();
@@ -409,50 +405,42 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
             #vis #name: #vitreon::Param<#field_type>,
         });
         initializers.push(quote! {
-            #name: #vitreon::Param::__new::<Self>(
-                |#params| &#params.downcast_ref::<Self>()
-                    .expect("parameter layout validated").#name
-            ),
+            #name: #vitreon::Param::__new::<Self>(#index),
         });
         names.push(name);
         param_types.push(field_type);
     }
     let slots_doc = format!("Typed parameter references for `{owner}`.");
-    let inserts = binding_scope(
-        &[&params, &layout],
-        quote! {
-            impl #vitreon::Params for #owner {
-                type Slots = #slots;
+    let inserts = quote! {
+        impl #vitreon::Params for #owner {
+            type Slots = #slots;
 
-                fn __invalid_type() -> ::core::option::Option<&'static str> {
-                    #(
-                        if !<#param_types as #vitreon::ScalarValue>::__VALID_TYPE {
-                            return ::core::option::Option::Some(::core::stringify!(#names));
-                        }
-                    )*
-                    ::core::option::Option::None
-                }
-
-                fn __slots() -> Self::Slots {
-                    #slots { #(#initializers)* }
-                }
+            fn __invalid_type() -> ::core::option::Option<&'static str> {
+                #(
+                    if !<#param_types as #vitreon::ScalarValue>::__VALID_TYPE {
+                        return ::core::option::Option::Some(::core::stringify!(#names));
+                    }
+                )*
+                ::core::option::Option::None
             }
 
-            impl #vitreon::InsertSlots<#owner> for #slots {
-                fn __validate_layout(
-                    &self,
-                    #layout: ::core::any::TypeId,
-                ) -> ::core::result::Result<(), #vitreon::PrepareError> {
-                    #(self.#names.__validate_layout(#layout)?;)*
-                    ::core::result::Result::Ok(())
-                }
-
-                fn __row(&self, #params: &dyn ::core::any::Any) -> #owner {
-                    #owner { #(#names: self.#names.__get(#params),)* }
-                }
+            fn __slots() -> Self::Slots {
+                #slots { #(#initializers)* }
             }
-        },
-    );
+
+            fn __encode_params(&self) -> ::core::result::Result<#vitreon::EncodedParams, #vitreon::BindError> {
+                ::core::result::Result::Ok(#vitreon::EncodedParams::Scalars(::std::vec![#(
+                    #vitreon::EncodedScalar::new(::core::clone::Clone::clone(&self.#names)),
+                )*]))
+            }
+        }
+
+        impl #vitreon::InsertSlots<#owner> for #slots {
+            fn __positions(&self) -> ::std::vec::Vec<(::core::any::TypeId, usize)> {
+                ::std::vec![#(self.#names.__slot(),)*]
+            }
+        }
+    };
     Ok(quote! {
         #[doc = #slots_doc]
         #vis type #slots = <#owner as #vitreon::Params>::Slots;
@@ -472,7 +460,7 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
                 }
             }
 
-            const _: () = #inserts;
+            #inserts
         };
     })
 }

@@ -1,6 +1,9 @@
-use std::{any::Any, sync::Arc};
+use std::{marker::PhantomData, sync::Arc};
 
-use crate::{Column, ExecutionError, Expr, Predicate, Query, ScalarValue, Table, database::Data};
+use crate::{
+    Column, EncodedParams, EvalRow, ExecutionError, Expr, Predicate, Query, ScalarValue, Table,
+    database::Data, schema::Invariant,
+};
 
 /// A row of an inner join. Both input sides are present.
 pub type InnerJoin<L, R> = JoinRow<Present<L>, Present<R>>;
@@ -19,20 +22,32 @@ pub struct JoinRow<L, R> {
 }
 
 #[doc(hidden)]
-pub struct Present<T>(Arc<T>);
+pub struct Present<T>(EvalRow, Invariant<T>);
+
+impl<T> Present<T> {
+    fn new(row: EvalRow) -> Self {
+        Self(row, PhantomData)
+    }
+}
 
 impl<T> Clone for Present<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self::new(self.0.clone())
     }
 }
 
 #[doc(hidden)]
-pub struct Optional<T>(Option<Arc<T>>);
+pub struct Optional<T>(Option<EvalRow>, Invariant<T>);
+
+impl<T> Optional<T> {
+    fn new(row: Option<EvalRow>) -> Self {
+        Self(row, PhantomData)
+    }
+}
 
 impl<T> Clone for Optional<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self::new(self.0.clone())
     }
 }
 
@@ -46,8 +61,8 @@ impl<L: Table, R: 'static> JoinRow<Present<L>, R> {
 impl<L: 'static, R: 'static> JoinRow<Present<L>, R> {
     /// Evaluate an expression against the left input.
     pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, V> {
-        Expr::new(expression.layouts, move |row: &Self, params| {
-            (expression.evaluate)(&row.left.0, params)
+        Expr::new(expression.layouts, move |row, params| {
+            (expression.evaluate)(&row.get::<Self>().left.0, params)
         })
     }
 }
@@ -62,8 +77,9 @@ impl<L: Table, R: 'static> JoinRow<Optional<L>, R> {
 impl<L: 'static, R: 'static> JoinRow<Optional<L>, R> {
     /// Evaluate against the left input when present, returning NULL otherwise.
     pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, Option<V::Value>> {
-        Expr::new(expression.layouts, move |row: &Self, params| {
-            row.left
+        Expr::new(expression.layouts, move |row, params| {
+            row.get::<Self>()
+                .left
                 .0
                 .as_ref()
                 .map(|left| (expression.evaluate)(left, params))
@@ -83,8 +99,8 @@ impl<L: 'static, R: Table> JoinRow<L, Present<R>> {
 impl<L: 'static, R: 'static> JoinRow<L, Present<R>> {
     /// Evaluate an expression against the right input.
     pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, V> {
-        Expr::new(expression.layouts, move |row: &Self, params| {
-            (expression.evaluate)(&row.right.0, params)
+        Expr::new(expression.layouts, move |row, params| {
+            (expression.evaluate)(&row.get::<Self>().right.0, params)
         })
     }
 }
@@ -99,8 +115,9 @@ impl<L: 'static, R: Table> JoinRow<L, Optional<R>> {
 impl<L: 'static, R: 'static> JoinRow<L, Optional<R>> {
     /// Evaluate against the right input when present, returning NULL otherwise.
     pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, Option<V::Value>> {
-        Expr::new(expression.layouts, move |row: &Self, params| {
-            row.right
+        Expr::new(expression.layouts, move |row, params| {
+            row.get::<Self>()
+                .right
                 .0
                 .as_ref()
                 .map(|right| (expression.evaluate)(right, params))
@@ -117,12 +134,12 @@ struct Join<L, R> {
 }
 
 impl<L: 'static, R: 'static> Join<L, R> {
-    fn query<Out: Clone + 'static>(
+    fn query<A: Send + Sync + 'static, B: Send + Sync + 'static>(
         self,
-        matched: fn(Arc<L>, Arc<R>) -> Out,
-        only_left: Option<fn(Arc<L>) -> Out>,
-        only_right: Option<fn(Arc<R>) -> Out>,
-    ) -> Query<Out> {
+        matched: fn(EvalRow, EvalRow) -> JoinRow<A, B>,
+        only_left: Option<fn(EvalRow) -> JoinRow<A, B>>,
+        only_right: Option<fn(EvalRow) -> JoinRow<A, B>>,
+    ) -> Query<JoinRow<A, B>> {
         let tables = self
             .left
             .tables
@@ -134,7 +151,6 @@ impl<L: 'static, R: 'static> Join<L, R> {
         let validate = join.clone();
         Query::new(
             tables,
-            Out::clone,
             move |params| {
                 validate.left.validate(params)?;
                 validate.right.validate(params)?;
@@ -148,7 +164,7 @@ impl<L: 'static, R: 'static> Join<L, R> {
                         Pair::Right(r) => only_right.map(|emit| emit(r)),
                     };
                     if let Some(row) = row {
-                        output(&row)?;
+                        output(&EvalRow::join(row))?;
                     }
                     Ok(())
                 })
@@ -159,22 +175,22 @@ impl<L: 'static, R: 'static> Join<L, R> {
     fn scan(
         &self,
         data: &Data,
-        params: &dyn Any,
-        output: &mut dyn FnMut(Pair<L, R>) -> Result<(), ExecutionError>,
+        params: &EncodedParams,
+        output: &mut dyn FnMut(Pair) -> Result<(), ExecutionError>,
     ) -> Result<(), ExecutionError> {
         let mut right = Vec::new();
         self.right.scan(data, params, &mut |row| {
-            right.push((Arc::new((self.right.copy)(row)), false));
+            right.push((row.clone(), false));
             Ok(())
         })?;
         self.left.scan(data, params, &mut |row| {
-            let left = Arc::new((self.left.copy)(row));
+            let left = row.clone();
             let mut matched = false;
             for (right, matched_right) in &mut right {
-                let row = InnerJoin {
-                    left: Present(left.clone()),
-                    right: Present(right.clone()),
-                };
+                let row = EvalRow::join(InnerJoin::<L, R> {
+                    left: Present::new(left.clone()),
+                    right: Present::new(right.clone()),
+                });
                 if self.on.evaluate(&row, params)? == Some(true) {
                     output(Pair::Both(left.clone(), right.clone()))?;
                     matched = true;
@@ -195,10 +211,10 @@ impl<L: 'static, R: 'static> Join<L, R> {
     }
 }
 
-enum Pair<L, R> {
-    Both(Arc<L>, Arc<R>),
-    Left(Arc<L>),
-    Right(Arc<R>),
+enum Pair {
+    Both(EvalRow, EvalRow),
+    Left(EvalRow),
+    Right(EvalRow),
 }
 
 impl<L: 'static> Query<L> {
@@ -215,8 +231,8 @@ impl<L: 'static> Query<L> {
         }
         .query(
             |left, right| JoinRow {
-                left: Present(left),
-                right: Present(right),
+                left: Present::new(left),
+                right: Present::new(right),
             },
             None,
             None,
@@ -236,12 +252,12 @@ impl<L: 'static> Query<L> {
         }
         .query(
             |left, right| JoinRow {
-                left: Present(left),
-                right: Optional(Some(right)),
+                left: Present::new(left),
+                right: Optional::new(Some(right)),
             },
             Some(|left| JoinRow {
-                left: Present(left),
-                right: Optional(None),
+                left: Present::new(left),
+                right: Optional::new(None),
             }),
             None,
         )
@@ -260,13 +276,13 @@ impl<L: 'static> Query<L> {
         }
         .query(
             |left, right| JoinRow {
-                left: Optional(Some(left)),
-                right: Present(right),
+                left: Optional::new(Some(left)),
+                right: Present::new(right),
             },
             None,
             Some(|right| JoinRow {
-                left: Optional(None),
-                right: Present(right),
+                left: Optional::new(None),
+                right: Present::new(right),
             }),
         )
     }
@@ -284,16 +300,16 @@ impl<L: 'static> Query<L> {
         }
         .query(
             |left, right| JoinRow {
-                left: Optional(Some(left)),
-                right: Optional(Some(right)),
+                left: Optional::new(Some(left)),
+                right: Optional::new(Some(right)),
             },
             Some(|left| JoinRow {
-                left: Optional(Some(left)),
-                right: Optional(None),
+                left: Optional::new(Some(left)),
+                right: Optional::new(None),
             }),
             Some(|right| JoinRow {
-                left: Optional(None),
-                right: Optional(Some(right)),
+                left: Optional::new(None),
+                right: Optional::new(Some(right)),
             }),
         )
     }

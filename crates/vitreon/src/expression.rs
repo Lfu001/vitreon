@@ -1,20 +1,23 @@
 use std::{
     any::{Any, TypeId},
     cmp::Ordering,
+    marker::PhantomData,
     ops::{Add, Div, Mul, Not, Sub},
     sync::Arc,
 };
 
 use crate::{
-    ExecutionError, Number, Numeric, Params, Predicate, PrepareError, Scalar, ScalarValue, Table,
+    EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, Number, Numeric, Params,
+    Predicate, PrepareError, Scalar, ScalarValue, Table,
     numeric::{self, Arithmetic},
+    schema::Invariant,
 };
 
 /// A typed reference to a column from table `T` with scalar type `V`.
 pub struct Column<T, V> {
     pub(crate) name: &'static str,
-    pub(crate) get: fn(&T) -> &V,
-    pub(crate) set: fn(&mut T, V),
+    index: usize,
+    types: Invariant<(T, V)>,
 }
 
 impl<T, V> Clone for Column<T, V> {
@@ -27,8 +30,20 @@ impl<T, V> Copy for Column<T, V> {}
 
 impl<T: Table, V: ScalarValue> Column<T, V> {
     #[doc(hidden)]
-    pub const fn __new(name: &'static str, get: fn(&T) -> &V, set: fn(&mut T, V)) -> Self {
-        Self { name, get, set }
+    pub const fn __new(name: &'static str, index: usize) -> Self {
+        Self {
+            name,
+            index,
+            types: PhantomData,
+        }
+    }
+
+    pub(crate) fn get<'row>(&self, row: &'row EncodedRow) -> &'row V {
+        row[self.index].get()
+    }
+
+    pub(crate) fn set(&self, row: &mut EncodedRow, value: V) {
+        row[self.index] = EncodedScalar::new(value);
     }
 
     /// Test for equality, producing UNKNOWN if either value is NULL.
@@ -104,14 +119,15 @@ pub enum Nulls {
 }
 
 pub(crate) type SortValue = Box<dyn Any>;
-type Key<T> = dyn Fn(&T, &dyn Any) -> Result<SortValue, ExecutionError> + Send + Sync;
+type Key = dyn Fn(&EvalRow, &EncodedParams) -> Result<SortValue, ExecutionError> + Send + Sync;
 type Compare = dyn Fn(&SortValue, &SortValue) -> Ordering + Send + Sync;
 
 /// A typed expression and comparison direction for sorting rows.
 pub struct Order<T> {
     layouts: Vec<TypeId>,
-    pub(crate) key: Box<Key<T>>,
+    pub(crate) key: Box<Key>,
     pub(crate) compare: Box<Compare>,
+    row: Invariant<T>,
 }
 
 impl<T> Order<T> {
@@ -120,12 +136,11 @@ impl<T> Order<T> {
     }
 }
 
-type ParamGetter<V> = fn(&dyn Any) -> &V;
-
 /// A typed reference to a value supplied when a prepared pipeline is bound.
 pub struct Param<V> {
-    get: ParamGetter<V>,
+    index: usize,
     pub(crate) params: TypeId,
+    value: Invariant<V>,
 }
 
 impl<V> Copy for Param<V> {}
@@ -137,10 +152,11 @@ impl<V> Clone for Param<V> {
 
 impl<V: ScalarValue> Param<V> {
     #[doc(hidden)]
-    pub fn __new<P: Params>(get: ParamGetter<V>) -> Self {
+    pub fn __new<P: Params>(index: usize) -> Self {
         Self {
-            get,
+            index,
             params: TypeId::of::<P>(),
+            value: PhantomData,
         }
     }
 
@@ -150,17 +166,22 @@ impl<V: ScalarValue> Param<V> {
     }
 
     #[doc(hidden)]
-    pub fn __get(&self, params: &dyn Any) -> V {
-        (self.get)(params).clone()
+    pub fn __slot(&self) -> (TypeId, usize) {
+        (self.params, self.index)
+    }
+
+    pub(crate) fn get(&self, params: &EncodedParams) -> V {
+        params.scalar(self.index).get::<V>().clone()
     }
 }
 
-type Evaluate<T, V> = dyn Fn(&T, &dyn Any) -> Result<V, ExecutionError> + Send + Sync;
+type Evaluate<V> = dyn Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError> + Send + Sync;
 
 /// A typed scalar expression over a row and its bound parameters.
 pub struct Expr<T, V> {
-    pub(crate) evaluate: Arc<Evaluate<T, V>>,
+    pub(crate) evaluate: Arc<Evaluate<V>>,
     pub(crate) layouts: Vec<TypeId>,
+    row: Invariant<T>,
 }
 
 impl<T, V> Clone for Expr<T, V> {
@@ -168,6 +189,7 @@ impl<T, V> Clone for Expr<T, V> {
         Self {
             evaluate: self.evaluate.clone(),
             layouts: self.layouts.clone(),
+            row: PhantomData,
         }
     }
 }
@@ -183,9 +205,9 @@ pub(crate) fn validate_layouts(layouts: &[TypeId], params: TypeId) -> Result<(),
 impl<T: 'static, V: ScalarValue> Expr<T, V> {
     pub(crate) fn new(
         layouts: Vec<TypeId>,
-        evaluate: impl Fn(&T, &dyn Any) -> Result<V, ExecutionError> + Send + Sync + 'static,
+        evaluate: impl Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError> + Send + Sync + 'static,
     ) -> Self {
-        let evaluate = move |row: &T, params: &dyn Any| {
+        let evaluate = move |row: &EvalRow, params: &EncodedParams| {
             if V::__VALID_TYPE {
                 evaluate(row, params)
             } else {
@@ -195,6 +217,7 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         Self {
             evaluate: Arc::new(evaluate),
             layouts,
+            row: PhantomData,
         }
     }
 
@@ -207,7 +230,11 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         validate_layouts(&self.layouts, params)
     }
 
-    pub(crate) fn evaluate(&self, row: &T, params: &dyn Any) -> Result<V, ExecutionError> {
+    pub(crate) fn evaluate(
+        &self,
+        row: &EvalRow,
+        params: &EncodedParams,
+    ) -> Result<V, ExecutionError> {
         (self.evaluate)(row, params)
     }
 
@@ -302,6 +329,7 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         Order {
             layouts: self.layouts,
             key: Box::new(move |row, params| Ok(Box::new((self.evaluate)(row, params)?))),
+            row: PhantomData,
             compare: Box::new(move |a, b| {
                 let a = a.downcast_ref::<V>().unwrap().__as_value();
                 let b = b.downcast_ref::<V>().unwrap().__as_value();
@@ -449,13 +477,13 @@ impl<T: 'static, V: ScalarValue> IntoExpr<T, V> for V {
 
 impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
     fn from(param: Param<V>) -> Self {
-        Self::new(vec![param.params], move |_, p| Ok(param.__get(p)))
+        Self::new(vec![param.params], move |_, p| Ok(param.get(p)))
     }
 }
 
 impl<T: Table, V: ScalarValue> From<Column<T, V>> for Expr<T, V> {
     fn from(column: Column<T, V>) -> Self {
-        Self::new(Vec::new(), move |row, _| Ok((column.get)(row).clone()))
+        Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone()))
     }
 }
 
@@ -556,8 +584,8 @@ arithmetic_operator!(Mul, mul, Mul);
 arithmetic_operator!(Div, div, Div);
 
 pub(crate) fn matches<T: 'static>(
-    row: &T,
-    params: &dyn Any,
+    row: &EvalRow,
+    params: &EncodedParams,
     filters: &[Expr<T, Option<bool>>],
 ) -> Result<bool, ExecutionError> {
     for filter in filters {

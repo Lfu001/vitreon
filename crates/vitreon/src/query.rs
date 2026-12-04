@@ -1,29 +1,25 @@
-use std::{
-    any::{Any, TypeId},
-    cmp::Ordering,
-    collections::HashSet,
-    hash::Hash,
-};
+use std::{any::TypeId, cmp::Ordering, collections::HashSet, hash::Hash};
 
 use crate::{
-    Column, ExecutionError, Expr, Operation, Order, Param, Predicate, PrepareError, ReadOperation,
-    ScalarValue, Table,
+    Column, EncodedParams, EvalRow, ExecutionError, Expr, Operation, Order, Param, Predicate,
+    PrepareError, ReadOperation, ScalarValue, Table,
     database::Data,
     expression::{SortValue, matches},
     operation::sealed,
 };
 
 mod projection_sealed {
-    pub trait Sealed {}
+    pub trait Sealed<T> {}
 }
 
 /// A column, expression, or tuple that determines the type of a result row.
-pub trait Projection<T>: projection_sealed::Sealed + Send + Sync + 'static {
+pub trait Projection<T>: projection_sealed::Sealed<T> + Send + Sync + 'static {
     /// The projected row type.
     type Row: Send + Sync + 'static;
 
     #[doc(hidden)]
-    fn __project(&self, row: &T, params: &dyn Any) -> Result<Self::Row, ExecutionError>;
+    fn __project(&self, row: &EvalRow, params: &EncodedParams)
+    -> Result<Self::Row, ExecutionError>;
 
     #[doc(hidden)]
     fn __layouts(&self) -> Vec<TypeId>;
@@ -34,12 +30,12 @@ pub trait Projection<T>: projection_sealed::Sealed + Send + Sync + 'static {
     }
 }
 
-impl<T, V> projection_sealed::Sealed for Column<T, V> {}
+impl<T, V> projection_sealed::Sealed<T> for Column<T, V> {}
 impl<T: Table, V: ScalarValue> Projection<T> for Column<T, V> {
     type Row = V;
 
-    fn __project(&self, row: &T, _: &dyn Any) -> Result<V, ExecutionError> {
-        Ok((self.get)(row).clone())
+    fn __project(&self, row: &EvalRow, _: &EncodedParams) -> Result<V, ExecutionError> {
+        Ok(self.get(row.get()).clone())
     }
 
     fn __layouts(&self) -> Vec<TypeId> {
@@ -47,11 +43,11 @@ impl<T: Table, V: ScalarValue> Projection<T> for Column<T, V> {
     }
 }
 
-impl<T, V> projection_sealed::Sealed for Expr<T, V> {}
+impl<T, V> projection_sealed::Sealed<T> for Expr<T, V> {}
 impl<T: 'static, V: ScalarValue> Projection<T> for Expr<T, V> {
     type Row = V;
 
-    fn __project(&self, row: &T, params: &dyn Any) -> Result<V, ExecutionError> {
+    fn __project(&self, row: &EvalRow, params: &EncodedParams) -> Result<V, ExecutionError> {
         self.evaluate(row, params)
     }
 
@@ -62,12 +58,12 @@ impl<T: 'static, V: ScalarValue> Projection<T> for Expr<T, V> {
 
 macro_rules! tuple_projection {
     ($($projection:ident : $index:tt),+) => {
-        impl<$($projection: projection_sealed::Sealed),+> projection_sealed::Sealed for ($($projection,)+) {}
+        impl<T, $($projection: projection_sealed::Sealed<T>),+> projection_sealed::Sealed<T> for ($($projection,)+) {}
 
         impl<T, $($projection: Projection<T>),+> Projection<T> for ($($projection,)+) {
             type Row = ($($projection::Row,)+);
 
-            fn __project(&self, row: &T, params: &dyn Any) -> Result<Self::Row, ExecutionError> {
+            fn __project(&self, row: &EvalRow, params: &EncodedParams) -> Result<Self::Row, ExecutionError> {
                 Ok(($(self.$index.__project(row, params)?,)+))
             }
 
@@ -87,32 +83,29 @@ tuple_projection!(A: 0, B: 1, C: 2, D: 3, E: 4);
 tuple_projection!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
 
 type Validate = dyn Fn(TypeId) -> Result<(), PrepareError> + Send + Sync;
-type Scan<T> =
-    dyn Fn(&Data, &dyn Any, &mut Consumer<T>) -> Result<(), ExecutionError> + Send + Sync;
-type Consumer<'a, T> = dyn FnMut(&T) -> Result<(), ExecutionError> + 'a;
+type Scan =
+    dyn Fn(&Data, &EncodedParams, &mut Consumer) -> Result<(), ExecutionError> + Send + Sync;
+type Consumer<'a> = dyn FnMut(&EvalRow) -> Result<(), ExecutionError> + 'a;
 
 /// A typed row source before projection. Use it to filter, group, or join tables.
 pub struct Query<T> {
     pub(crate) tables: Vec<TypeId>,
     validate: Box<Validate>,
-    pub(crate) copy: fn(&T) -> T,
-    scan: Box<Scan<T>>,
+    scan: Box<Scan>,
     filters: Vec<Expr<T, Option<bool>>>,
 }
 
 impl<T: 'static> Query<T> {
     pub(crate) fn new(
         tables: Vec<TypeId>,
-        copy: fn(&T) -> T,
         validate: impl Fn(TypeId) -> Result<(), PrepareError> + Send + Sync + 'static,
-        scan: impl Fn(&Data, &dyn Any, &mut Consumer<T>) -> Result<(), ExecutionError>
+        scan: impl Fn(&Data, &EncodedParams, &mut Consumer) -> Result<(), ExecutionError>
         + Send
         + Sync
         + 'static,
     ) -> Self {
         Self {
             tables,
-            copy,
             validate: Box::new(validate),
             scan: Box::new(scan),
             filters: Vec::new(),
@@ -126,7 +119,6 @@ impl<T: 'static> Query<T> {
     {
         Self::new(
             vec![TypeId::of::<T>()],
-            T::__clone_row,
             |_| Ok(()),
             |data, _, consume| {
                 for row in data.rows::<T>() {
@@ -166,8 +158,8 @@ impl<T: 'static> Query<T> {
     pub(crate) fn scan(
         &self,
         data: &Data,
-        params: &dyn Any,
-        consume: &mut Consumer<T>,
+        params: &EncodedParams,
+        consume: &mut Consumer,
     ) -> Result<(), ExecutionError> {
         (self.scan)(data, params, &mut |row| {
             if matches(row, params, &self.filters)? {
@@ -234,7 +226,7 @@ impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
 
 #[allow(private_interfaces)]
 impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
-    fn execute(&self, data: &Data, params: &dyn Any) -> Result<Vec<R>, ExecutionError> {
+    fn execute(&self, data: &Data, params: &EncodedParams) -> Result<Vec<R>, ExecutionError> {
         let mut selected = Vec::<(Vec<SortValue>, R)>::new();
         self.source.scan(data, params, &mut |row| {
             let keys = self
@@ -288,17 +280,17 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Operation for Select<T, R> {
     }
 }
 
-impl<T: 'static, K: Clone + Send + Sync + 'static> projection_sealed::Sealed
+impl<T: 'static, K: Clone + Send + Sync + 'static> projection_sealed::Sealed<crate::Group<T, K>>
     for crate::GroupKey<T, K>
 {
 }
 
-impl<V> projection_sealed::Sealed for Param<V> {}
+impl<T, V> projection_sealed::Sealed<T> for Param<V> {}
 impl<T: 'static, V: ScalarValue> Projection<T> for Param<V> {
     type Row = V;
 
-    fn __project(&self, _: &T, params: &dyn Any) -> Result<V, ExecutionError> {
-        Ok(self.__get(params))
+    fn __project(&self, _: &EvalRow, params: &EncodedParams) -> Result<V, ExecutionError> {
+        Ok(self.get(params))
     }
 
     fn __layouts(&self) -> Vec<TypeId> {

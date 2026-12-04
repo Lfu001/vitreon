@@ -1,13 +1,13 @@
 use std::{
-    any::{Any, TypeId},
+    any::TypeId,
     collections::{HashMap, HashSet},
     marker::PhantomData,
 };
 
 use crate::{
-    Column, ExecutionError, Expr, IntoExpr, Operation, ParamLayout, Params, Predicate,
-    PrepareError, ScalarValue, Table, WriteOperation, database::Data, expression::matches,
-    operation::sealed,
+    BindError, Column, EncodedParams, EncodedRow, EvalRow, ExecutionError, Expr, IntoExpr,
+    Operation, ParamLayout, Params, Predicate, PrepareError, ScalarValue, Table, WriteOperation,
+    database::Data, expression::matches, operation::sealed, schema::Invariant,
 };
 
 /// An insert or primary-key upsert awaiting its typed input mapping.
@@ -40,8 +40,9 @@ impl<T: Table> InsertBuilder<T> {
         T::Slots: InsertSlots<T>,
     {
         Insert {
-            slots: Box::new(slots),
+            slots: slots.__positions(),
             upsert: self.upsert,
+            table: PhantomData,
         }
     }
 
@@ -56,8 +57,7 @@ impl<T: Table> InsertBuilder<T> {
 
 #[doc(hidden)]
 pub trait InsertSlots<T>: Send + Sync + 'static {
-    fn __validate_layout(&self, layout: TypeId) -> Result<(), PrepareError>;
-    fn __row(&self, params: &dyn Any) -> T;
+    fn __positions(&self) -> Vec<(TypeId, usize)>;
 }
 
 /// A typed set of rows for one batch insert or upsert.
@@ -78,12 +78,22 @@ impl<T: Table> Batch<T> {
 impl<T: Table> Params for Batch<T> {
     type Slots = ();
     fn __slots() -> Self::Slots {}
+
+    fn __encode_params(&self) -> Result<EncodedParams, BindError> {
+        let rows = self
+            .0
+            .iter()
+            .map(T::__encode_row)
+            .collect::<Result<_, _>>()?;
+        Ok(EncodedParams::Batch(rows))
+    }
 }
 
 /// An insert or upsert that reports the number of rows inserted or replaced.
 pub struct Insert<T> {
-    slots: Box<dyn InsertSlots<T>>,
+    slots: Vec<(TypeId, usize)>,
     upsert: bool,
+    table: Invariant<T>,
 }
 
 /// A batch insert or upsert that reports the number of rows inserted or replaced.
@@ -93,7 +103,7 @@ pub struct BatchInsert<T> {
 }
 
 fn validate_upsert<T: Table>(upsert: bool) -> Result<(), PrepareError> {
-    if upsert && T::__primary_key_columns().is_empty() {
+    if upsert && T::__PRIMARY_KEY_POSITIONS.is_empty() {
         return Err(PrepareError::MissingPrimaryKey);
     }
     Ok(())
@@ -101,7 +111,7 @@ fn validate_upsert<T: Table>(upsert: bool) -> Result<(), PrepareError> {
 
 fn insert<T: Table>(
     data: &mut Data,
-    rows: impl IntoIterator<Item = T>,
+    rows: impl IntoIterator<Item = EvalRow>,
     upsert: bool,
 ) -> Result<u64, ExecutionError> {
     let mut rows = rows.into_iter().peekable();
@@ -112,18 +122,21 @@ fn insert<T: Table>(
     if !upsert {
         let before = table.len();
         table.extend(rows);
-        validate_primary_key(table)?;
+        validate_primary_key::<T>(table)?;
         return Ok((table.len() - before) as u64);
     }
 
     let existing: HashMap<_, _> = table
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| row.__primary_key().map(|key| (key, index)))
-        .collect();
+        .map(|(index, row)| {
+            let key = primary_key::<T>(row)?.expect("upserts have a primary key");
+            Ok((key, index))
+        })
+        .collect::<Result<_, ExecutionError>>()?;
     let mut seen = HashSet::new();
     for row in rows {
-        let key = primary_key(&row)?.ok_or(ExecutionError::NullPrimaryKey)?;
+        let key = primary_key::<T>(&row)?.expect("upserts have a primary key");
         let index = existing.get(&key);
         if !seen.insert(key) {
             return Err(ExecutionError::DuplicatePrimaryKey);
@@ -137,17 +150,26 @@ fn insert<T: Table>(
     Ok(seen.len() as u64)
 }
 
-fn primary_key<T: Table>(row: &T) -> Result<Option<T::PrimaryKey>, ExecutionError> {
-    if row.__primary_key_contains_null() {
-        return Err(ExecutionError::NullPrimaryKey);
+fn primary_key<T: Table>(row: &EvalRow) -> Result<Option<EncodedRow>, ExecutionError> {
+    if T::__PRIMARY_KEY_POSITIONS.is_empty() {
+        return Ok(None);
     }
-    Ok(row.__primary_key())
+    let fields = row.get::<EncodedRow>();
+    let mut key = Vec::with_capacity(T::__PRIMARY_KEY_POSITIONS.len());
+    for &index in T::__PRIMARY_KEY_POSITIONS {
+        let field = &fields[index];
+        if field.is_null() {
+            return Err(ExecutionError::NullPrimaryKey);
+        }
+        key.push(field.clone());
+    }
+    Ok(Some(key))
 }
 
-fn validate_primary_key<T: Table>(rows: &[T]) -> Result<(), ExecutionError> {
+fn validate_primary_key<T: Table>(rows: &[EvalRow]) -> Result<(), ExecutionError> {
     let mut keys = HashSet::new();
     for row in rows {
-        if let Some(key) = primary_key(row)?
+        if let Some(key) = primary_key::<T>(row)?
             && !keys.insert(key)
         {
             return Err(ExecutionError::DuplicatePrimaryKey);
@@ -158,8 +180,13 @@ fn validate_primary_key<T: Table>(rows: &[T]) -> Result<(), ExecutionError> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Insert<T> {
-    fn execute(&self, data: &mut Data, params: &dyn Any) -> Result<u64, ExecutionError> {
-        insert(data, [self.slots.__row(params)], self.upsert)
+    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+        let row: EncodedRow = self
+            .slots
+            .iter()
+            .map(|&(_, index)| params.scalar(index).clone())
+            .collect();
+        insert::<T>(data, [EvalRow::table(row)], self.upsert)
     }
 }
 
@@ -170,17 +197,21 @@ impl<T: Table> sealed::Operation for Insert<T> {
 
     fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
         validate_upsert::<T>(self.upsert)?;
-        self.slots.__validate_layout(params)
+        if self.slots.iter().all(|&(layout, _)| layout == params) {
+            Ok(())
+        } else {
+            Err(PrepareError::ParameterLayoutMismatch)
+        }
     }
 }
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for BatchInsert<T> {
-    fn execute(&self, data: &mut Data, params: &dyn Any) -> Result<u64, ExecutionError> {
-        let batch = params
-            .downcast_ref::<Batch<T>>()
-            .expect("batch parameter layout validated");
-        insert(data, batch.0.iter().map(T::__clone_row), self.upsert)
+    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+        let EncodedParams::Batch(rows) = params else {
+            unreachable!("batch parameter layout validated");
+        };
+        insert::<T>(data, rows.iter().cloned().map(EvalRow::table), self.upsert)
     }
 }
 
@@ -199,17 +230,18 @@ impl<T: Table> sealed::Operation for BatchInsert<T> {
 }
 
 type Validate = dyn Fn(TypeId) -> Result<(), PrepareError> + Send + Sync;
-type Apply<T> = dyn Fn(&T, &dyn Any, &mut T) -> Result<(), ExecutionError> + Send + Sync;
+type Apply =
+    dyn Fn(&EvalRow, &EncodedParams, &mut EncodedRow) -> Result<(), ExecutionError> + Send + Sync;
 
-struct Assignment<T> {
+struct Assignment {
     validate: Box<Validate>,
-    apply: Box<Apply<T>>,
+    apply: Box<Apply>,
 }
 
 /// An update that contributes the number of matched rows as its output.
 pub struct Update<T> {
     filters: Vec<Expr<T, Option<bool>>>,
-    assignments: Vec<Assignment<T>>,
+    assignments: Vec<Assignment>,
 }
 
 impl<T: Table> Update<T> {
@@ -234,7 +266,7 @@ impl<T: Table> Update<T> {
         self.assignments.push(Assignment {
             validate: Box::new(move |params| for_validation.validate(params)),
             apply: Box::new(move |row, params, updated| {
-                (column.set)(updated, value.evaluate(row, params)?);
+                column.set(updated, value.evaluate(row, params)?);
                 Ok(())
             }),
         });
@@ -244,15 +276,15 @@ impl<T: Table> Update<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Update<T> {
-    fn execute(&self, data: &mut Data, params: &dyn Any) -> Result<u64, ExecutionError> {
+    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
         let mut changes = Vec::new();
         for (index, row) in data.rows::<T>().iter().enumerate() {
             if matches(row, params, &self.filters)? {
-                let mut updated = row.__clone_row();
+                let mut updated = row.get::<EncodedRow>().clone();
                 for assignment in &self.assignments {
                     (assignment.apply)(row, params, &mut updated)?;
                 }
-                changes.push((index, updated));
+                changes.push((index, EvalRow::table(updated)));
             }
         }
         let count = changes.len() as u64;
@@ -261,7 +293,7 @@ impl<T: Table> sealed::Write<u64> for Update<T> {
             for (index, updated) in changes {
                 rows[index] = updated;
             }
-            validate_primary_key(rows)?;
+            validate_primary_key::<T>(rows)?;
         }
         Ok(count)
     }
@@ -307,7 +339,7 @@ impl<T: Table> Delete<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Delete<T> {
-    fn execute(&self, data: &mut Data, params: &dyn Any) -> Result<u64, ExecutionError> {
+    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
         let selected = data
             .rows::<T>()
             .iter()

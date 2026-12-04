@@ -1,20 +1,15 @@
-use std::{
-    any::{Any, TypeId},
-    collections::HashMap,
-    hash::Hash,
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{any::TypeId, collections::HashMap, hash::Hash, marker::PhantomData, sync::Arc};
 
 use crate::{
-    ExecutionError, Expr, Number, Numeric, Predicate, Projection, Query, ScalarValue, Select,
-    numeric::Sum,
+    EncodedParams, EvalRow, ExecutionError, Expr, Number, Numeric, Predicate, Projection, Query,
+    ScalarValue, Select, numeric::Sum, schema::Invariant,
 };
 
 /// A group of rows with the same key, or the sole group of an unkeyed aggregate.
 pub struct Group<T, K> {
     key: K,
-    rows: Arc<Vec<T>>,
+    rows: Arc<Vec<EvalRow>>,
+    input: Invariant<T>,
 }
 
 impl<T, K: Clone> Clone for Group<T, K> {
@@ -22,6 +17,7 @@ impl<T, K: Clone> Clone for Group<T, K> {
         Self {
             key: self.key.clone(),
             rows: self.rows.clone(),
+            input: PhantomData,
         }
     }
 }
@@ -32,8 +28,8 @@ pub struct GroupKey<T, K>(PhantomData<fn(T) -> K>);
 impl<T: 'static, K: Clone + Send + Sync + 'static> Projection<Group<T, K>> for GroupKey<T, K> {
     type Row = K;
 
-    fn __project(&self, group: &Group<T, K>, _: &dyn Any) -> Result<K, ExecutionError> {
-        Ok(group.key.clone())
+    fn __project(&self, row: &EvalRow, _: &EncodedParams) -> Result<K, ExecutionError> {
+        Ok(row.get::<Group<T, K>>().key.clone())
     }
 
     fn __layouts(&self) -> Vec<TypeId> {
@@ -44,7 +40,7 @@ impl<T: 'static, K: Clone + Send + Sync + 'static> Projection<Group<T, K>> for G
 impl<T: 'static, K: ScalarValue> Group<T, K> {
     /// Read a scalar group key, including a NULL key.
     pub fn key() -> Expr<Self, K> {
-        Expr::new(Vec::new(), |group: &Self, _| Ok(group.key.clone()))
+        Expr::new(Vec::new(), |row, _| Ok(row.get::<Self>().key.clone()))
     }
 }
 
@@ -56,14 +52,15 @@ impl<T: 'static, K: 'static> Group<T, K> {
 
     /// Count all rows, including rows that contain NULL.
     pub fn count_all() -> Expr<Self, i64> {
-        Expr::new(Vec::new(), |group: &Self, _| {
-            i64::try_from(group.rows.len()).map_err(|_| ExecutionError::IntegerOverflow)
+        Expr::new(Vec::new(), |row, _| {
+            i64::try_from(row.get::<Self>().rows.len()).map_err(|_| ExecutionError::IntegerOverflow)
         })
     }
 
     /// Count rows for which the expression is non-NULL.
     pub fn count<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, i64> {
-        Expr::new(value.__layouts(), move |group: &Self, params| {
+        Expr::new(value.__layouts(), move |row, params| {
+            let group = row.get::<Self>();
             let mut count = 0_u64;
             for row in group.rows.iter() {
                 if value.__project(row, params)?.__value().is_some() {
@@ -94,7 +91,8 @@ impl<T: 'static, K: 'static> Group<T, K> {
         value: impl Projection<T, Row = V>,
         finish: fn(Sum, u64) -> Result<Option<N>, ExecutionError>,
     ) -> Expr<Self, Option<N>> {
-        Expr::new(value.__layouts(), move |group: &Self, params| {
+        Expr::new(value.__layouts(), move |row, params| {
+            let group = row.get::<Self>();
             let mut sum = Sum::new();
             let mut count = 0_u64;
             for row in group.rows.iter() {
@@ -121,7 +119,8 @@ impl<T: 'static, K: 'static> Group<T, K> {
         value: impl Projection<T, Row = V>,
         pick: fn(V::Value, V::Value) -> V::Value,
     ) -> Expr<Self, Option<V::Value>> {
-        Expr::new(value.__layouts(), move |group: &Self, params| {
+        Expr::new(value.__layouts(), move |row, params| {
+            let group = row.get::<Self>();
             let mut result = None;
             for row in group.rows.iter() {
                 if let Some(current) = value.__project(row, params)?.__value() {
@@ -164,28 +163,28 @@ impl<T: 'static> Query<T> {
         let validate_key = key.clone();
         Grouped(Query::new(
             input.tables.clone(),
-            Group::clone,
             move |params| {
                 validate.validate(params)?;
                 validate_key.__validate(params)
             },
             move |data, params, output| {
                 let mut indices = HashMap::new();
-                let mut groups = Vec::<(_, Vec<T>)>::new();
+                let mut groups = Vec::<(_, Vec<EvalRow>)>::new();
                 input.scan(data, params, &mut |row| {
                     let key = key.__project(row, params)?;
                     let index = *indices.entry(key.clone()).or_insert_with(|| {
                         groups.push((key, Vec::new()));
                         groups.len() - 1
                     });
-                    groups[index].1.push((input.copy)(row));
+                    groups[index].1.push(row.clone());
                     Ok(())
                 })?;
                 for (key, rows) in groups {
-                    output(&Group {
+                    output(&EvalRow::group(Group::<T, P::Row> {
                         key,
                         rows: Arc::new(rows),
-                    })?;
+                        input: PhantomData,
+                    }))?;
                 }
                 Ok(())
             },
@@ -198,18 +197,18 @@ impl<T: 'static> Query<T> {
         let validate = input.clone();
         Grouped(Query::new(
             input.tables.clone(),
-            Group::clone,
             move |params| validate.validate(params),
             move |data, params, output| {
                 let mut rows = Vec::new();
                 input.scan(data, params, &mut |row| {
-                    rows.push((input.copy)(row));
+                    rows.push(row.clone());
                     Ok(())
                 })?;
-                output(&Group {
+                output(&EvalRow::group(Group::<T, ()> {
                     key: (),
                     rows: Arc::new(rows),
-                })
+                    input: PhantomData,
+                }))
             },
         ))
     }

@@ -1,12 +1,12 @@
 use std::{any::TypeId, collections::HashSet, hash::Hash};
 
 use crate::{
-    Column, ExecutionError, Expr, Predicate, ScalarValue, Schema, SchemaError, Table,
-    database::Data,
+    Column, EncodedParams, EvalRow, ExecutionError, Expr, Predicate, ScalarValue, Schema,
+    SchemaError, Table, database::Data,
 };
 
 mod sealed {
-    pub trait Key {}
+    pub trait Key<T> {}
 }
 
 /// A column or tuple of columns that can declare or reference a relational key.
@@ -14,7 +14,7 @@ mod sealed {
 /// Each tuple can hold up to twelve items. Nest tuples to describe wider keys.
 /// A foreign key and its target use the same tuple structure, with matching
 /// non-null types at each position.
-pub trait Key<T: Table>: sealed::Key + Send + Sync + 'static {
+pub trait Key<T: Table>: sealed::Key<T> + Send + Sync + 'static {
     /// The key's ordered non-null component types.
     type Values: Eq + Hash;
 
@@ -22,10 +22,10 @@ pub trait Key<T: Table>: sealed::Key + Send + Sync + 'static {
     fn __columns(&self) -> Vec<&'static str>;
 
     #[doc(hidden)]
-    fn __values(&self, row: &T) -> Option<Self::Values>;
+    fn __values(&self, row: &EvalRow) -> Option<Self::Values>;
 }
 
-impl<T, V> sealed::Key for Column<T, V> {}
+impl<T, V> sealed::Key<T> for Column<T, V> {}
 
 impl<T: Table, V: ScalarValue> Key<T> for Column<T, V> {
     type Values = V::Value;
@@ -34,14 +34,14 @@ impl<T: Table, V: ScalarValue> Key<T> for Column<T, V> {
         vec![self.name]
     }
 
-    fn __values(&self, row: &T) -> Option<Self::Values> {
-        (self.get)(row).__as_value().cloned()
+    fn __values(&self, row: &EvalRow) -> Option<Self::Values> {
+        self.get(row.get()).__as_value().cloned()
     }
 }
 
 macro_rules! tuple_key {
     ($($key:ident : $index:tt),+) => {
-        impl<$($key: sealed::Key),+> sealed::Key for ($($key,)+) {}
+        impl<T, $($key: sealed::Key<T>),+> sealed::Key<T> for ($($key,)+) {}
 
         impl<T: Table, $($key: Key<T>),+> Key<T> for ($($key,)+) {
             type Values = ($($key::Values,)+);
@@ -52,7 +52,7 @@ macro_rules! tuple_key {
                 columns
             }
 
-            fn __values(&self, row: &T) -> Option<Self::Values> {
+            fn __values(&self, row: &EvalRow) -> Option<Self::Values> {
                 Some(($(self.$index.__values(row)?,)+))
             }
         }
@@ -189,8 +189,9 @@ impl Constraints {
                 parameters: !condition.layouts.is_empty(),
             },
             validate: Box::new(move |data| {
+                let params = EncodedParams::Scalars(Vec::new());
                 for row in data.rows::<T>() {
-                    if condition.evaluate(row, &())?.__into_truth() == Some(false) {
+                    if condition.evaluate(row, &params)?.__into_truth() == Some(false) {
                         return Err(ExecutionError::CheckViolation(name));
                     }
                 }
