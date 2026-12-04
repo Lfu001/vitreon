@@ -12,3 +12,7 @@ db = { package = "vitreon", path = "../vitreon" }
 [[test]]
 name = "typed_operations"
 path = "tests/typed_operations.rs"
+
+[[test]]
+name = "relational"
+path = "tests/relational.rs"

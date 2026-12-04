@@ -1,0 +1,226 @@
+use std::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
+
+use crate::ExecutionError;
+
+mod sealed {
+    pub trait ScalarValue {}
+}
+
+/// A scalar that can be stored, bound, or returned by an expression.
+///
+/// `Option<V>` adds SQL NULL to any non-null [`Scalar`].
+pub trait ScalarValue: sealed::ScalarValue + Clone + Ord + Hash + Send + Sync + 'static {
+    /// The scalar type without NULL.
+    type Value: Scalar;
+    /// Boolean result with the same nullability as this type.
+    type Truth: Predicate;
+
+    #[doc(hidden)]
+    const __VALID_TYPE: bool = true;
+
+    #[doc(hidden)]
+    fn __value(self) -> Option<Self::Value>;
+    #[doc(hidden)]
+    fn __as_value(&self) -> Option<&Self::Value>;
+    #[doc(hidden)]
+    fn __truth(value: Option<bool>) -> Self::Truth;
+}
+
+/// A scalar whose Rust type cannot represent SQL NULL.
+///
+/// The initial types are `bool`, `i32`, `i64`, [`Decimal`], [`F64`],
+/// `String` (UTF-8), `Vec<u8>` (bytes), [`Uuid`], [`Date`], and
+/// [`Timestamp`].
+pub trait Scalar: ScalarValue<Value = Self, Truth = bool> {}
+
+/// A Boolean condition. `None` represents UNKNOWN.
+pub trait Predicate: ScalarValue<Truth = Self> {
+    #[doc(hidden)]
+    fn __into_truth(self) -> Option<bool>;
+}
+
+impl Predicate for bool {
+    fn __into_truth(self) -> Option<bool> {
+        Some(self)
+    }
+}
+
+impl Predicate for Option<bool> {
+    fn __into_truth(self) -> Option<bool> {
+        self
+    }
+}
+
+macro_rules! non_null_scalar {
+    ([$($generic:tt)*] $scalar:ty $(, $valid:expr)?) => {
+        impl<$($generic)*> sealed::ScalarValue for $scalar {}
+        impl<$($generic)*> ScalarValue for $scalar {
+            type Value = Self;
+            type Truth = bool;
+            $(const __VALID_TYPE: bool = $valid;)?
+            fn __value(self) -> Option<Self> { Some(self) }
+            fn __as_value(&self) -> Option<&Self> { Some(self) }
+            fn __truth(value: Option<bool>) -> bool { value.expect("non-null operands") }
+        }
+        impl<$($generic)*> Scalar for $scalar {}
+    };
+}
+
+non_null_scalar!([] bool);
+non_null_scalar!([] i32);
+non_null_scalar!([] i64);
+non_null_scalar!([] String);
+non_null_scalar!([] Vec<u8>);
+non_null_scalar!([] F64);
+non_null_scalar!([const P: u32, const S: u32] Decimal<P, S>, P >= 1 && P <= 38 && S <= P);
+non_null_scalar!([] Uuid);
+non_null_scalar!([] Date);
+non_null_scalar!([] Timestamp);
+
+impl<V: Scalar> sealed::ScalarValue for Option<V> {}
+impl<V: Scalar> ScalarValue for Option<V> {
+    type Value = V;
+    type Truth = Option<bool>;
+    const __VALID_TYPE: bool = V::__VALID_TYPE;
+
+    fn __value(self) -> Option<V> {
+        self
+    }
+    fn __as_value(&self) -> Option<&V> {
+        self.as_ref()
+    }
+    fn __truth(value: Option<bool>) -> Option<bool> {
+        value
+    }
+}
+
+/// A finite IEEE-754 binary64 value with one representation for signed zero.
+///
+/// Construct it with [`F64::new`] before binding or storing it. Arithmetic
+/// requires an exact binary64 result and reports division by zero or overflow.
+///
+/// ```compile_fail
+/// #[derive(vitreon::Params)]
+/// struct Input { value: f64 }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct F64(f64);
+
+impl F64 {
+    /// Reject NaN and either infinity. Canonicalize signed zero.
+    pub fn new(value: f64) -> Result<Self, ExecutionError> {
+        if !value.is_finite() {
+            return Err(ExecutionError::NonFiniteFloat);
+        }
+        Ok(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Return the finite value.
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for F64 {
+    type Error = ExecutionError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl Eq for F64 {}
+
+impl PartialOrd for F64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for F64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Hash for F64 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+/// A fixed-scale decimal with precision `P` and scale `S`.
+///
+/// Construct it from the signed integer coefficient of `coefficient × 10⁻ˢ`.
+/// Precision is in 1..=38 and scale is in 0..=P.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Decimal<const P: u32, const S: u32>(i128);
+
+impl<const P: u32, const S: u32> Decimal<P, S> {
+    /// Check the precision, scale, and coefficient before constructing a value.
+    pub fn from_coefficient(coefficient: i128) -> Result<Self, ExecutionError> {
+        if !Self::__VALID_TYPE {
+            return Err(ExecutionError::InvalidDecimalType);
+        }
+        if coefficient.unsigned_abs() >= 10_u128.pow(P) {
+            return Err(ExecutionError::DecimalOverflow);
+        }
+        Ok(Self(coefficient))
+    }
+
+    /// Return the exact signed coefficient.
+    pub fn coefficient(self) -> i128 {
+        self.0
+    }
+}
+
+/// A UUID compared in canonical byte order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Uuid([u8; 16]);
+
+impl Uuid {
+    /// Construct from the sixteen UUID bytes in network order.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the sixteen UUID bytes.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+/// A Gregorian date represented by signed days since 1970-01-01.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date(i32);
+
+impl Date {
+    /// Construct from a day offset from 1970-01-01.
+    pub const fn from_days_since_epoch(days: i32) -> Self {
+        Self(days)
+    }
+
+    /// Return the day offset.
+    pub const fn days_since_epoch(self) -> i32 {
+        self.0
+    }
+}
+
+/// A UTC timestamp represented by signed microseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(i64);
+
+impl Timestamp {
+    /// Construct from a UTC microsecond offset from the Unix epoch.
+    pub const fn from_micros_since_epoch(micros: i64) -> Self {
+        Self(micros)
+    }
+
+    /// Return the UTC microsecond offset.
+    pub const fn micros_since_epoch(self) -> i64 {
+        self.0
+    }
+}

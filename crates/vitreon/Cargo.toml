@@ -6,3 +6,5 @@ edition.workspace = true
 [dependencies]
 thiserror = "2"
 vitreon-derive = { path = "../vitreon-derive" }
+num-bigint = "0.4"
+num-traits = "0.2"

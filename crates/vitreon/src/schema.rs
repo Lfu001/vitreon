@@ -1,13 +1,28 @@
 use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
+use crate::{Constraints, SchemaError};
+
 // These types use exact identities at runtime, so their type parameters cannot be coerced.
 pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
 
 /// A database's table set. Implement with [`derive(Schema)`](crate::Schema)
 /// on a concrete struct whose field types implement [`Table`].
+///
+/// Use `#[vitreon(constraints = function)]` to register additional constraints.
+/// See [`Constraints`] for typed UNIQUE, foreign-key, and CHECK declarations.
 pub trait Schema: Send + Sync + 'static {
     #[doc(hidden)]
     fn __table_ids() -> &'static [TypeId];
+
+    #[doc(hidden)]
+    fn __validate_columns() -> Result<(), SchemaError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn __constraints() -> Constraints {
+        Constraints::new()
+    }
 }
 
 /// A row type. Implement with [`derive(Table)`](crate::Table) on a concrete
@@ -28,6 +43,21 @@ pub trait Table: Sized + Send + Sync + 'static {
     fn __primary_key(&self) -> Option<Self::PrimaryKey>;
 
     #[doc(hidden)]
+    fn __primary_key_columns() -> &'static [&'static str] {
+        &[]
+    }
+
+    #[doc(hidden)]
+    fn __primary_key_contains_null(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn __validate_columns() -> Result<(), SchemaError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
     fn __clone_row(&self) -> Self;
 }
 
@@ -44,6 +74,11 @@ pub trait Params: Sized + Send + Sync + 'static {
 
     #[doc(hidden)]
     fn __slots() -> Self::Slots;
+
+    #[doc(hidden)]
+    fn __invalid_type() -> Option<&'static str> {
+        None
+    }
 }
 
 impl Params for () {

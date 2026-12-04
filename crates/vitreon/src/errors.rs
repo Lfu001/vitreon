@@ -6,6 +6,37 @@ pub enum CreateError {
     /// The target already contains a database.
     #[error("a database already exists at this target")]
     AlreadyExists,
+    /// The schema contains an invalid constraint declaration.
+    #[error(transparent)]
+    InvalidSchema(#[from] SchemaError),
+}
+
+/// An invalid relational constraint declaration.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SchemaError {
+    /// A column uses an invalid decimal definition.
+    #[error("{table}.{column} has an invalid scalar type")]
+    InvalidColumnType {
+        /// The row type containing the column.
+        table: &'static str,
+        /// The name of the invalid column.
+        column: &'static str,
+    },
+    /// Two constraints share the same name.
+    #[error("duplicate constraint name {0}")]
+    DuplicateConstraint(&'static str),
+    /// A constraint uses a table outside the schema.
+    #[error("constraint {0} references a table outside the schema")]
+    ConstraintTableMissing(&'static str),
+    /// A key declaration lists the same column twice.
+    #[error("constraint {0} repeats a key column")]
+    RepeatedKeyColumn(&'static str),
+    /// A foreign key references columns with no primary or unique declaration.
+    #[error("foreign key {0} does not reference a primary or unique key")]
+    ForeignTargetNotUnique(&'static str),
+    /// A CHECK predicate references bound inputs.
+    #[error("check constraint {0} uses a parameter")]
+    CheckUsesParams(&'static str),
 }
 
 /// Failure to open a database.
@@ -22,6 +53,9 @@ pub enum OpenError {
 /// Failure to prepare a pipeline for a database.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PrepareError {
+    /// A parameter uses an invalid decimal definition.
+    #[error("parameter {0} has an invalid scalar type")]
+    InvalidParameterType(&'static str),
     /// The operation's table is absent from the database schema.
     #[error("the table is not in the database schema")]
     TableNotInSchema,
@@ -31,6 +65,9 @@ pub enum PrepareError {
     /// An update has no column assignments.
     #[error("an update requires at least one column assignment")]
     MissingAssignments,
+    /// An upsert requires a declared primary key.
+    #[error("an upsert requires a primary key")]
+    MissingPrimaryKey,
 }
 
 /// Failure to bind parameters to a prepared operation.
@@ -63,9 +100,39 @@ pub enum ExecutionError {
     /// A table's primary key would no longer be unique.
     #[error("duplicate primary key")]
     DuplicatePrimaryKey,
+    /// A primary key contains a NULL component.
+    #[error("NULL primary key")]
+    NullPrimaryKey,
+    /// A UNIQUE constraint would contain a duplicate non-NULL key.
+    #[error("unique constraint {0} violated")]
+    UniqueViolation(&'static str),
+    /// A foreign key would refer to a missing target row.
+    #[error("foreign key {0} violated")]
+    ForeignKeyViolation(&'static str),
+    /// A CHECK predicate evaluated to FALSE.
+    #[error("check constraint {0} violated")]
+    CheckViolation(&'static str),
     /// An integer result falls outside its type's range.
     #[error("integer overflow")]
     IntegerOverflow,
+    /// A decimal result falls outside its declared precision.
+    #[error("decimal overflow")]
+    DecimalOverflow,
+    /// The precision or scale of a decimal falls outside supported limits.
+    #[error("invalid decimal precision or scale")]
+    InvalidDecimalType,
+    /// A floating-point value or result is NaN or infinite.
+    #[error("non-finite floating-point value")]
+    NonFiniteFloat,
+    /// A divisor is zero.
+    #[error("division by zero")]
+    DivisionByZero,
+    /// The result would require rounding in its output type.
+    #[error("inexact arithmetic result")]
+    InexactResult,
+    /// A checked cast cannot exactly represent its input.
+    #[error("invalid numeric conversion")]
+    InvalidConversion,
 }
 
 /// Failure to submit a command buffer.

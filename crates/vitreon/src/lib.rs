@@ -5,25 +5,81 @@
 //! [`CommandEncoder`], and submit its command buffer to a [`Transaction`].
 //! Read rows through their read ticket. Fetch write outputs using their write
 //! tickets after the transaction commits.
+//!
+//! Queries use Rust's `Option<T>` for nullable columns and choose a null order
+//! for each nullable sort term. Use an explicit sort and enough tie-breakers
+//! for reproducible pages.
+//!
+//! Import [`table::TableOperations`] to use `query()`, `delete()`, and
+//! `upsert()`. Use `query()` to join sources or form groups before selecting
+//! a result.
+//! Join predicates use [`InnerJoin`] to reference both inputs. In an outer join,
+//! select columns through the corresponding join type to receive `Option<T>`
+//! for a side that may be absent. Use [`Group`] for group keys and aggregates.
+//!
+//! An insert, update, delete, or upsert validates its completed set of changes.
+//! A failed expression or constraint aborts the transaction, including earlier
+//! submitted writes. Declare constraints on the schema with [`Constraints`].
+//!
+//! ```
+//! use vitreon::{Nulls, Params, Pipeline, PipelineDescriptor, Schema, Table};
+//!
+//! #[derive(Table)]
+//! struct Item {
+//!     #[vitreon(primary_key)]
+//!     id: i64,
+//!     quantity: Option<i64>,
+//! }
+//! #[derive(Schema)]
+//! struct Shop { items: Item }
+//! #[derive(Params)]
+//! struct Search { below: i32 }
+//!
+//! let params = Search::layout();
+//! let query = Pipeline::<Shop>::new(PipelineDescriptor {
+//!     operation: Item::select((Item::id, Item::quantity))
+//!         .filter(Item::quantity.lt(params.slots().below))
+//!         .order_by(Item::quantity.asc_nulls(Nulls::Last))
+//!         .order_by(Item::id.asc())
+//!         .page(0, 20),
+//!     params,
+//! });
+//! ```
 
 extern crate self as vitreon;
 
+mod constraint;
 mod database;
 mod errors;
 mod expression;
+mod group;
+mod join;
+mod mutation;
+mod numeric;
 mod operation;
+mod query;
+mod scalar;
 mod schema;
+pub mod table;
 mod transaction;
 
+pub use constraint::{Constraints, Key};
 pub use database::{Database, Target};
 pub use errors::*;
-pub use expression::{Column, Expr, IntoExpr, Order, Param, Scalar};
+pub use expression::{Column, ComparisonOperand, Expr, IntoExpr, Nulls, Order, Param};
+pub use group::{Group, GroupKey, Grouped};
+pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
 #[doc(hidden)]
-pub use operation::InsertSlots;
+pub use join::{Optional, Present};
+#[doc(hidden)]
+pub use mutation::InsertSlots;
+pub use mutation::{Batch, BatchInsert, Delete, Insert, InsertBuilder, Update};
+pub use numeric::{Number, Numeric};
 pub use operation::{
-    Bound, Insert, InsertBuilder, Operation, Pipeline, PipelineDescriptor, Prepared, Projection,
-    ReadOperation, Select, Update, WriteOperation,
+    Bound, Operation, Pipeline, PipelineDescriptor, Prepared, ReadOperation, WriteOperation,
 };
+pub use query::{Projection, Query, Select};
+pub use scalar::{Date, Decimal, F64, Predicate, Scalar, ScalarValue, Timestamp, Uuid};
 pub use schema::{__table_id, ParamLayout, Params, Schema, Table};
 pub use transaction::{
     CommandBuffer, CommandEncoder, Committed, ReadTicket, Rows, Transaction, WriteTicket,

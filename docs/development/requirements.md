@@ -5,7 +5,7 @@ Read the referenced sections for the contract. The prerequisites guide integrati
 | Requirement | Approved sections | Integration prerequisites | Acceptance checks |
 | --- | --- | --- | --- |
 | VT-01 Typed operations and temporary databases | Atlas `#product`, API `#database`, `#commands`, `#return-values` | — | Use the public types from a separate crate. Check command order, readback, and result types. |
-| VT-02 Relational operations and types | Atlas `#product`, `#queries`, API `#query`, `#crud` | VT-01 | Use table-driven tests for point and range queries, pagination, joins, aggregates, types and comparisons, NULL, constraints, and expression errors. |
+| VT-02 Relational operations and types | Atlas `#product`, `#queries`, API `#query`, `#crud` | VT-01 | [Rust public contract](../../crates/vitreon/src/lib.rs) and [external table-driven tests](../../crates/vitreon-acceptance/tests/relational.rs) for point and range queries, pagination, joins, aggregates, types and comparisons, NULL, constraints, and expression errors. |
 | VT-03 Transaction retries and readback | Atlas `#transactions`, API `#transaction`, `#return-values`, `#errors` | Relevant parts of VT-01 and VT-02 | Check contention for the last item and retry behavior before and after readback into Rust. |
 | VT-04 Concurrency control and identity | Atlas `#transactions` | VT-02, VT-03 | Control execution order to check range, index, and constraint dependencies, waits and cancellation, and identity across attempts. |
 | VT-05 Result streams and resources | Atlas `#product`, `#question-stream`, handoff `#stream-contract` | VT-02, VT-03 | Check normal completion, failure after yielding rows, rejection of partial results by full collection, and batch resource limits. |

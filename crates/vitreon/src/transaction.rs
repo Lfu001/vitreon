@@ -172,7 +172,11 @@ impl<S> CommandEncoder<S> {
         }
 
         let write = Box::new(move |data: &mut Data| {
-            bound.operation.execute(data, &bound.params).map(boxed)
+            let value = bound.operation.execute(data, &bound.params)?;
+            for table in bound.operation.tables() {
+                data.validate(table)?;
+            }
+            Ok(boxed(value))
         });
         Ok(WriteTicket {
             ticket: self.record(Kind::Write(write))?,

@@ -1,0 +1,249 @@
+use std::{any::TypeId, collections::HashSet, hash::Hash};
+
+use crate::{
+    Column, ExecutionError, Expr, Predicate, ScalarValue, Schema, SchemaError, Table,
+    database::Data,
+};
+
+mod sealed {
+    pub trait Key {}
+}
+
+/// A column or tuple of columns that can declare or reference a relational key.
+///
+/// Each tuple can hold up to twelve items. Nest tuples to describe wider keys.
+/// A foreign key and its target use the same tuple structure, with matching
+/// non-null types at each position.
+pub trait Key<T: Table>: sealed::Key + Send + Sync + 'static {
+    /// The key's ordered non-null component types.
+    type Values: Eq + Hash;
+
+    #[doc(hidden)]
+    fn __columns(&self) -> Vec<&'static str>;
+
+    #[doc(hidden)]
+    fn __values(&self, row: &T) -> Option<Self::Values>;
+}
+
+impl<T, V> sealed::Key for Column<T, V> {}
+
+impl<T: Table, V: ScalarValue> Key<T> for Column<T, V> {
+    type Values = V::Value;
+
+    fn __columns(&self) -> Vec<&'static str> {
+        vec![self.name]
+    }
+
+    fn __values(&self, row: &T) -> Option<Self::Values> {
+        (self.get)(row).__as_value().cloned()
+    }
+}
+
+macro_rules! tuple_key {
+    ($($key:ident : $index:tt),+) => {
+        impl<$($key: sealed::Key),+> sealed::Key for ($($key,)+) {}
+
+        impl<T: Table, $($key: Key<T>),+> Key<T> for ($($key,)+) {
+            type Values = ($($key::Values,)+);
+
+            fn __columns(&self) -> Vec<&'static str> {
+                let mut columns = Vec::new();
+                $(columns.extend(self.$index.__columns());)+
+                columns
+            }
+
+            fn __values(&self, row: &T) -> Option<Self::Values> {
+                Some(($(self.$index.__values(row)?,)+))
+            }
+        }
+    };
+}
+
+tuple_key!(A: 0, B: 1);
+tuple_key!(A: 0, B: 1, C: 2);
+tuple_key!(A: 0, B: 1, C: 2, D: 3);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10);
+tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10, L: 11);
+
+#[derive(PartialEq, Eq)]
+struct Columns {
+    table: TypeId,
+    names: Vec<&'static str>,
+}
+
+impl Columns {
+    fn new<T: Table>(mut names: Vec<&'static str>) -> Self {
+        names.sort_unstable();
+        Self {
+            table: TypeId::of::<T>(),
+            names,
+        }
+    }
+
+    fn has_duplicate(&self) -> bool {
+        self.names.windows(2).any(|pair| pair[0] == pair[1])
+    }
+}
+
+type Validate = dyn Fn(&Data) -> Result<(), ExecutionError> + Send + Sync;
+
+struct Constraint {
+    name: &'static str,
+    local: Columns,
+    kind: Kind,
+    validate: Box<Validate>,
+}
+
+enum Kind {
+    Unique,
+    Foreign { target: Columns, primary: bool },
+    Check { parameters: bool },
+}
+
+/// Typed UNIQUE, foreign-key, and CHECK declarations for a schema.
+///
+/// Pass a function that returns this registry to
+/// `#[vitreon(constraints = function)]` on a derived [`Schema`]. Ordinary
+/// primary keys are declared on the table fields. Every mutation validates
+/// affected constraints on its complete candidate set.
+#[derive(Default)]
+pub struct Constraints(Vec<Constraint>);
+
+impl Constraints {
+    /// Start with no additional constraints.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Require that fully non-null keys occur at most once.
+    pub fn unique<T: Table>(mut self, name: &'static str, key: impl Key<T>) -> Self {
+        self.0.push(Constraint {
+            name,
+            local: Columns::new::<T>(key.__columns()),
+            kind: Kind::Unique,
+            validate: Box::new(move |data| {
+                let mut keys = HashSet::new();
+                for value in data.rows::<T>().iter().filter_map(|row| key.__values(row)) {
+                    if !keys.insert(value) {
+                        return Err(ExecutionError::UniqueViolation(name));
+                    }
+                }
+                Ok(())
+            }),
+        });
+        self
+    }
+
+    /// Reference a primary or unique key with the same non-null component types.
+    ///
+    /// MATCH SIMPLE permits a referencing key with any NULL component.
+    /// Updates and deletes that leave a dangling reference fail.
+    pub fn foreign_key<T, U, K, Target>(mut self, name: &'static str, from: K, to: Target) -> Self
+    where
+        T: Table,
+        U: Table,
+        K: Key<T>,
+        Target: Key<U, Values = K::Values>,
+    {
+        let target = Columns::new::<U>(to.__columns());
+        let primary = target == Columns::new::<U>(U::__primary_key_columns().to_vec());
+        self.0.push(Constraint {
+            name,
+            local: Columns::new::<T>(from.__columns()),
+            kind: Kind::Foreign { target, primary },
+            validate: Box::new(move |data| {
+                let targets: HashSet<_> = data
+                    .rows::<U>()
+                    .iter()
+                    .filter_map(|row| to.__values(row))
+                    .collect();
+                for value in data.rows::<T>().iter().filter_map(|row| from.__values(row)) {
+                    if !targets.contains(&value) {
+                        return Err(ExecutionError::ForeignKeyViolation(name));
+                    }
+                }
+                Ok(())
+            }),
+        });
+        self
+    }
+
+    /// Require a row predicate to evaluate to TRUE or UNKNOWN.
+    ///
+    /// A schema predicate uses columns and literals and has no bound parameters.
+    pub fn check<T: Table>(
+        mut self,
+        name: &'static str,
+        condition: Expr<T, impl Predicate>,
+    ) -> Self {
+        self.0.push(Constraint {
+            name,
+            local: Columns::new::<T>(Vec::new()),
+            kind: Kind::Check {
+                parameters: !condition.layouts.is_empty(),
+            },
+            validate: Box::new(move |data| {
+                for row in data.rows::<T>() {
+                    if condition.evaluate(row, &())?.__into_truth() == Some(false) {
+                        return Err(ExecutionError::CheckViolation(name));
+                    }
+                }
+                Ok(())
+            }),
+        });
+        self
+    }
+
+    pub(crate) fn validate_schema<S: Schema>(&self) -> Result<(), SchemaError> {
+        let mut names = HashSet::new();
+        for constraint in &self.0 {
+            let name = constraint.name;
+            if !names.insert(name) {
+                return Err(SchemaError::DuplicateConstraint(name));
+            }
+            if !S::__table_ids().contains(&constraint.local.table) {
+                return Err(SchemaError::ConstraintTableMissing(name));
+            }
+            if constraint.local.has_duplicate() {
+                return Err(SchemaError::RepeatedKeyColumn(name));
+            }
+            match &constraint.kind {
+                Kind::Foreign { target, primary } => {
+                    if !S::__table_ids().contains(&target.table) {
+                        return Err(SchemaError::ConstraintTableMissing(name));
+                    }
+                    if target.has_duplicate() {
+                        return Err(SchemaError::RepeatedKeyColumn(name));
+                    }
+                    if !primary
+                        && !self.0.iter().any(|candidate| {
+                            matches!(candidate.kind, Kind::Unique) && candidate.local == *target
+                        })
+                    {
+                        return Err(SchemaError::ForeignTargetNotUnique(name));
+                    }
+                }
+                Kind::Check { parameters: true } => return Err(SchemaError::CheckUsesParams(name)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_data(&self, data: &Data, changed: TypeId) -> Result<(), ExecutionError> {
+        for constraint in &self.0 {
+            if constraint.local.table == changed
+                || matches!(&constraint.kind, Kind::Foreign { target, .. } if target.table == changed)
+            {
+                (constraint.validate)(data)?;
+            }
+        }
+        Ok(())
+    }
+}

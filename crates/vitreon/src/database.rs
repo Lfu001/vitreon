@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    BeginError, CreateError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared,
-    Schema, Table, Transaction, schema::Invariant,
+    BeginError, Constraints, CreateError, ExecutionError, OpenError, Operation, Params, Pipeline,
+    PrepareError, Prepared, Schema, Table, Transaction, schema::Invariant,
 };
 
 /// The location and lifetime of an embedded database.
@@ -69,14 +69,23 @@ impl<S: Schema> Clone for Database<S> {
 impl<S: Schema> Database<S> {
     /// Create an empty database. Fails if the target already contains one.
     pub async fn create(target: &Target) -> Result<Self, CreateError> {
+        if target.temporary.lock().unwrap().is_some() {
+            return Err(CreateError::AlreadyExists);
+        }
+
+        S::__validate_columns()?;
+        let constraints = S::__constraints();
+        constraints.validate_schema::<S>()?;
         let mut slot = target.temporary.lock().unwrap();
         if slot.is_some() {
             return Err(CreateError::AlreadyExists);
         }
-
         let store = Arc::new(Store {
             schema: TypeId::of::<S>(),
-            state: Mutex::new(Arc::new(Data::default())),
+            state: Mutex::new(Arc::new(Data {
+                constraints: Arc::new(constraints),
+                tables: HashMap::new(),
+            })),
             identity: Arc::new(()),
         });
         *slot = Some(store.clone());
@@ -120,10 +129,18 @@ impl<S: Schema> Database<S> {
         &self,
         pipeline: &Pipeline<S, P, O>,
     ) -> Result<Prepared<S, P, O>, PrepareError> {
-        if !S::__table_ids().contains(&O::table_id()) {
+        if !pipeline
+            .operation
+            .tables()
+            .into_iter()
+            .all(|id| S::__table_ids().contains(&id))
+        {
             return Err(PrepareError::TableNotInSchema);
         }
 
+        if let Some(name) = P::__invalid_type() {
+            return Err(PrepareError::InvalidParameterType(name));
+        }
         pipeline.operation.validate(TypeId::of::<P>())?;
         Ok(Prepared::new(
             self.store.identity.clone(),
@@ -158,12 +175,17 @@ impl Store {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Data {
+    constraints: Arc<Constraints>,
     tables: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
 impl Data {
+    pub(crate) fn validate(&self, changed: TypeId) -> Result<(), ExecutionError> {
+        self.constraints.validate_data(self, changed)
+    }
+
     pub(crate) fn rows<T: Table>(&self) -> &[T] {
         self.tables
             .get(&TypeId::of::<T>())

@@ -18,7 +18,7 @@ pub fn table(input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input), expand_table)
 }
 
-#[proc_macro_derive(Schema)]
+#[proc_macro_derive(Schema, attributes(vitreon))]
 pub fn schema(input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input), expand_schema)
 }
@@ -146,7 +146,7 @@ impl FieldTypes {
         // a type macro referring to Self then sees the original struct.
         quote! {
             trait #name {
-                #(type #items: #vitreon::Scalar;)*
+                #(type #items: #vitreon::ScalarValue;)*
             }
 
             impl #name for #owner {
@@ -201,6 +201,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
     let mut names = Vec::new();
     let mut key_names = Vec::new();
     let mut key_fields = Vec::new();
+    let mut column_types = Vec::new();
     for (index, field) in fields.named.iter().enumerate() {
         let name = field.ident.as_ref().unwrap();
         let vis = &field.vis;
@@ -210,6 +211,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
             &[&row, &value],
             quote! {
                 #vitreon::Column::__new(
+                    ::core::stringify!(#name),
                     |#row: &#table| &#row.#name,
                     |#row, #value| #row.#name = #value,
                 )
@@ -220,6 +222,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
             key_fields.push(quote!(#name: #field_type,));
         }
         names.push(name);
+        column_types.push(field_type.clone());
         column_fields.push(quote! {
             #[doc = #column_doc]
             #vis #name: #vitreon::Column<#table, #field_type>,
@@ -293,6 +296,26 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
                     #key_value
                 }
 
+                fn __primary_key_columns() -> &'static [&'static str] {
+                    &[#(::core::stringify!(#key_names),)*]
+                }
+
+                fn __primary_key_contains_null(&self) -> bool {
+                    false #(|| #vitreon::ScalarValue::__as_value(&self.#key_names).is_none())*
+                }
+
+                fn __validate_columns() -> ::core::result::Result<(), #vitreon::SchemaError> {
+                    #(
+                        if !<#column_types as #vitreon::ScalarValue>::__VALID_TYPE {
+                            return ::core::result::Result::Err(#vitreon::SchemaError::InvalidColumnType {
+                                table: ::core::any::type_name::<Self>(),
+                                column: ::core::stringify!(#names),
+                            });
+                        }
+                    )*
+                    ::core::result::Result::Ok(())
+                }
+
                 fn __clone_row(&self) -> Self {
                     Self { #(#names: ::core::clone::Clone::clone(&self.#names),)* }
                 }
@@ -326,11 +349,38 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
 fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> Result<Tokens> {
     let name = &input.ident;
     let tables = fields.named.iter().map(|field| &field.ty);
+    let validated = tables.clone();
+    let mut constraints = None;
+    for attr in input
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("vitreon"))
+    {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("constraints") || constraints.is_some() {
+                return Err(meta.error("expected a single constraints = function declaration"));
+            }
+            constraints = Some(meta.value()?.parse::<syn::Path>()?);
+            Ok(())
+        })?;
+    }
+    let constraints = constraints.map(|path| {
+        quote! {
+            fn __constraints() -> #vitreon::Constraints { #path() }
+        }
+    });
     Ok(quote! {
         impl #vitreon::Schema for #name {
             fn __table_ids() -> &'static [::core::any::TypeId] {
                 const { &[#(#vitreon::__table_id::<#tables>(),)*] }
             }
+
+            fn __validate_columns() -> ::core::result::Result<(), #vitreon::SchemaError> {
+                #(<#validated as #vitreon::Table>::__validate_columns()?;)*
+                ::core::result::Result::Ok(())
+            }
+
+            #constraints
         }
     })
 }
@@ -347,6 +397,7 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
     let mut slot_fields = Vec::new();
     let mut initializers = Vec::new();
     let mut names = Vec::new();
+    let mut param_types = Vec::new();
 
     for (index, field) in fields.named.iter().enumerate() {
         let name = field.ident.as_ref().unwrap();
@@ -364,6 +415,7 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
             ),
         });
         names.push(name);
+        param_types.push(field_type);
     }
     let slots_doc = format!("Typed parameter references for `{owner}`.");
     let inserts = binding_scope(
@@ -371,6 +423,15 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
         quote! {
             impl #vitreon::Params for #owner {
                 type Slots = #slots;
+
+                fn __invalid_type() -> ::core::option::Option<&'static str> {
+                    #(
+                        if !<#param_types as #vitreon::ScalarValue>::__VALID_TYPE {
+                            return ::core::option::Option::Some(::core::stringify!(#names));
+                        }
+                    )*
+                    ::core::option::Option::None
+                }
 
                 fn __slots() -> Self::Slots {
                     #slots { #(#initializers)* }
