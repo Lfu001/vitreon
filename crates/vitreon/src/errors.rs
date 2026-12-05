@@ -1,3 +1,5 @@
+use std::{io, path::PathBuf};
+
 use thiserror::Error;
 
 /// Failure to create a database.
@@ -9,11 +11,23 @@ pub enum CreateError {
     /// The schema contains an invalid constraint declaration.
     #[error(transparent)]
     InvalidSchema(#[from] SchemaError),
+    /// The persistent store could not be created.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 /// An invalid relational constraint declaration.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SchemaError {
+    /// Persistent tables and schemas need column encodings supplied by their derives.
+    #[error("the schema lacks a persistent table layout")]
+    MissingPersistentLayout,
+    /// Two schema fields use the same table type.
+    #[error("a persistent schema repeats a table type")]
+    DuplicatePersistentTable,
+    /// A CHECK expression has no persistent definition.
+    #[error("check constraint {0} has no persistent definition")]
+    UnsupportedPersistentCheck(&'static str),
     /// A column uses an invalid decimal definition.
     #[error("{table}.{column} has an invalid scalar type")]
     InvalidColumnType {
@@ -48,11 +62,103 @@ pub enum OpenError {
     /// The database has a different schema.
     #[error("the database schema does not match the requested schema")]
     SchemaMismatch,
+    /// The requested persistent schema is invalid.
+    #[error(transparent)]
+    InvalidSchema(#[from] SchemaError),
+    /// The persistent store could not be opened.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// Failure at the persistent storage boundary.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StorageError {
+    /// Another handle or process owns the store.
+    #[error("the database is in use")]
+    InUse,
+    /// The caller does not have the filesystem permissions for this operation.
+    #[error("{operation} at {path:?} was denied: {detail}")]
+    PermissionDenied {
+        /// The failed operation.
+        operation: &'static str,
+        /// The affected path.
+        path: PathBuf,
+        /// The filesystem diagnostic.
+        detail: String,
+    },
+    /// A file operation or persistence barrier failed.
+    #[error("{operation} at {path:?} failed: {detail}")]
+    Io {
+        /// The failed operation.
+        operation: &'static str,
+        /// The affected path.
+        path: PathBuf,
+        /// The I/O error category.
+        kind: io::ErrorKind,
+        /// The filesystem diagnostic.
+        detail: String,
+    },
+    /// The published database evidence did not validate.
+    #[error("corrupt database at {path:?}: {detail}")]
+    Corruption {
+        /// The location of the inconsistent evidence.
+        path: PathBuf,
+        /// The failed integrity check.
+        detail: &'static str,
+    },
+    /// Reopening read-write is required to finish recovery.
+    #[error("the database requires read-write recovery")]
+    RecoveryRequired,
+    /// The store stopped after a storage failure. Reopen it before proceeding.
+    #[error("the database stopped after a storage failure")]
+    Stopped,
+    /// The persistent representation cannot be read by this library version.
+    #[error("unsupported persistent database format at {0:?}")]
+    UnsupportedFormat(PathBuf),
+    /// Persistent storage is unavailable on this operating system.
+    #[error("persistent storage is unsupported on this platform")]
+    UnsupportedPlatform,
+    /// The filesystem store does not allow writes through this handle.
+    #[error("the database is read-only")]
+    ReadOnly,
+    /// The store cannot allocate another commit generation.
+    #[error("the database has exhausted its commit generations")]
+    GenerationExhausted,
+    /// Another publication invalidated the stored generation.
+    #[error("the durable generation changed from {expected} to {actual}")]
+    StaleSnapshot {
+        /// The expected generation.
+        expected: u64,
+        /// The observed generation.
+        actual: u64,
+    },
+    /// The system could not allocate a persistent identifier.
+    #[error("could not generate a persistent identifier: {0}")]
+    Identity(String),
+}
+
+/// Failure to query a persistent commit request.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestStatusError {
+    /// The identifier belongs to a different database.
+    #[error("the commit request belongs to a different database")]
+    WrongDatabase,
+    /// The database has no persistent request history.
+    #[error("the database is temporary")]
+    Temporary,
+    /// The request history could not be verified.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 /// Failure to prepare a pipeline for a database.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PrepareError {
+    /// The persistent store is unavailable.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     /// A parameter uses an invalid decimal definition.
     #[error("parameter {0} has an invalid scalar type")]
     InvalidParameterType(&'static str),
@@ -99,7 +205,23 @@ pub struct BatchLimitError {
 /// Failure to begin a transaction.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum BeginError {}
+pub enum BeginError {
+    /// The request cannot be checked against this database.
+    #[error(transparent)]
+    Request(#[from] RequestStatusError),
+    /// The request has already committed. No new transaction was started.
+    #[error("the commit request has already committed")]
+    AlreadyCommitted,
+    /// Another transaction holds this request.
+    #[error("the commit request is already active")]
+    RequestPending,
+    /// The request cannot be submitted on a read-only handle.
+    #[error("the database is read-only")]
+    ReadOnly,
+    /// The persistent store is unavailable.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
 
 /// Failure to add a command to an encoder.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -118,6 +240,9 @@ pub enum RecordError {
 /// A failure while executing an operation.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ExecutionError {
+    /// The persistent database can no longer serve this operation.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     /// Canceling submission aborted the transaction and released its locks.
     #[error("transaction submission was canceled")]
     Canceled,
@@ -267,7 +392,9 @@ pub enum CommitError {
     #[error("the transaction did not commit: {0}")]
     NotCommitted(#[source] AbortCause),
     /// The outcome could not be determined. Repeating the write can apply it
-    /// twice. Temporary databases do not produce this outcome.
+    /// twice. Reopen the persistent database and check the transaction's
+    /// request ID before attempting it again. Temporary databases do not
+    /// produce this outcome.
     #[error("the transaction outcome is unknown: {0}")]
     OutcomeUnknown(#[source] Box<dyn std::error::Error + Send + Sync>),
 }

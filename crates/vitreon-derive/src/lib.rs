@@ -310,6 +310,12 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
                     ::core::result::Result::Ok(())
                 }
 
+                fn __persistent_columns() -> ::core::option::Option<::std::vec::Vec<#vitreon::StoredColumn>> {
+                    ::core::option::Option::Some(::std::vec![#(
+                        #vitreon::StoredColumn::__new::<#column_types>(::core::stringify!(#names)),
+                    )*])
+                }
+
                 fn __clone_row(&self) -> Self {
                     Self { #(#names: ::core::clone::Clone::clone(&self.#names),)* }
                 }
@@ -350,6 +356,11 @@ fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
     let name = &input.ident;
     let tables = fields.named.iter().map(|field| &field.ty);
     let validated = tables.clone();
+    let persisted = tables.clone();
+    let fields = fields
+        .named
+        .iter()
+        .map(|field| field.ident.as_ref().unwrap());
     let mut constraints = None;
     for attr in input
         .attrs
@@ -373,6 +384,12 @@ fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
         impl #vitreon::Schema for #name {
             fn __table_ids() -> &'static [::core::any::TypeId] {
                 const { &[#(#vitreon::__table_id::<#tables>(),)*] }
+            }
+
+            fn __persistent_tables() -> ::core::option::Option<::std::vec::Vec<#vitreon::StoredTable>> {
+                ::core::option::Option::Some(::std::vec![#(
+                    #vitreon::StoredTable::__new::<#persisted>(::core::stringify!(#fields))?,
+                )*])
             }
 
             fn __validate_columns() -> ::core::result::Result<(), #vitreon::SchemaError> {

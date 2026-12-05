@@ -8,3 +8,13 @@ thiserror = "2"
 vitreon-derive = { path = "../vitreon-derive" }
 num-bigint = "0.4"
 num-traits = "0.2"
+blake3 = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vitreon-storage = { path = "../vitreon-storage" }
+
+[features]
+fault-injection = ["vitreon-storage/fault-injection"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+getrandom = "0.4"

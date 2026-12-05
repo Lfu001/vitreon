@@ -10,6 +10,7 @@ use crate::{
     EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, Number, Numeric, Params,
     Predicate, PrepareError, Scalar, ScalarValue, Table,
     numeric::{self, Arithmetic},
+    persistent_scalar,
     schema::Invariant,
 };
 
@@ -180,6 +181,7 @@ type Evaluate<V> = dyn Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError>
 /// A typed scalar expression over a row and its bound parameters.
 pub struct Expr<T, V> {
     pub(crate) evaluate: Arc<Evaluate<V>>,
+    pub(crate) fingerprint: Option<[u8; 32]>,
     pub(crate) layouts: Vec<TypeId>,
     row: Invariant<T>,
 }
@@ -188,6 +190,7 @@ impl<T, V> Clone for Expr<T, V> {
     fn clone(&self) -> Self {
         Self {
             evaluate: self.evaluate.clone(),
+            fingerprint: self.fingerprint,
             layouts: self.layouts.clone(),
             row: PhantomData,
         }
@@ -216,14 +219,37 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         };
         Self {
             evaluate: Arc::new(evaluate),
+            fingerprint: None,
             layouts,
             row: PhantomData,
         }
     }
 
+    fn describe(
+        mut self,
+        operation: &'static str,
+        operands: &[Option<[u8; 32]>],
+        argument: impl serde::Serialize,
+    ) -> Self {
+        // Fixed-size child digests preserve tree structure independently of
+        // compiler identities, closure addresses and expression depth.
+        if operands.iter().all(Option::is_some) {
+            let bytes = serde_json::to_vec(&(
+                operation,
+                operands,
+                persistent_scalar::scalar_type::<V>(),
+                argument,
+            ))
+            .expect("expression descriptors contain only serializable values");
+            self.fingerprint = Some(*blake3::hash(&bytes).as_bytes());
+        }
+        self
+    }
+
     /// Construct a typed literal.
     pub fn literal(value: V) -> Self {
-        Self::new(Vec::new(), move |_, _| Ok(value.clone()))
+        let stored = persistent_scalar::encode(&value);
+        Self::new(Vec::new(), move |_, _| Ok(value.clone())).describe("literal", &[], stored)
     }
 
     pub(crate) fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
@@ -240,33 +266,40 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
 
     fn map<R: ScalarValue>(
         self,
+        name: &'static str,
         f: impl Fn(V) -> Result<R, ExecutionError> + Send + Sync + 'static,
     ) -> Expr<T, R> {
+        let operands = [self.fingerprint];
         Expr::new(self.layouts, move |row, params| {
             f((self.evaluate)(row, params)?)
         })
+        .describe(name, &operands, ())
     }
 
     fn combine<R: ScalarValue>(
         self,
+        name: &'static str,
         rhs: impl IntoExpr<T, V>,
         eval: impl Fn(V, V) -> Result<R, ExecutionError> + Send + Sync + 'static,
     ) -> Expr<T, R> {
         let rhs = rhs.into_expr();
+        let operands = [self.fingerprint, rhs.fingerprint];
         let layouts = self.layouts.into_iter().chain(rhs.layouts).collect();
         Expr::new(layouts, move |row, params| {
             let left = (self.evaluate)(row, params)?;
             let right = (rhs.evaluate)(row, params)?;
             eval(left, right)
         })
+        .describe(name, &operands, ())
     }
 
     fn compare<C>(
         self,
+        name: &'static str,
         rhs: impl ComparisonOperand<T, V, C>,
         test: fn(Ordering) -> bool,
     ) -> Expr<T, V::Truth> {
-        self.combine(rhs.into_comparison_expr(), move |a, b| {
+        self.combine(name, rhs.into_comparison_expr(), move |a, b| {
             let result = a
                 .__as_value()
                 .zip(b.__as_value())
@@ -277,42 +310,42 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
 
     /// Test for equality, producing UNKNOWN if either operand is NULL.
     pub fn eq<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_eq)
+        self.compare("eq", rhs, Ordering::is_eq)
     }
 
     /// Test for inequality, producing UNKNOWN if either operand is NULL.
     pub fn ne<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_ne)
+        self.compare("ne", rhs, Ordering::is_ne)
     }
 
     /// Test for less than, producing UNKNOWN if either operand is NULL.
     pub fn lt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_lt)
+        self.compare("lt", rhs, Ordering::is_lt)
     }
 
     /// Test for less than or equal, producing UNKNOWN if either operand is NULL.
     pub fn le<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_le)
+        self.compare("le", rhs, Ordering::is_le)
     }
 
     /// Test for greater than, producing UNKNOWN if either operand is NULL.
     pub fn gt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_gt)
+        self.compare("gt", rhs, Ordering::is_gt)
     }
 
     /// Test for greater than or equal, producing UNKNOWN if either operand is NULL.
     pub fn ge<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
-        self.compare(rhs, Ordering::is_ge)
+        self.compare("ge", rhs, Ordering::is_ge)
     }
 
     /// Test whether the operand evaluates to NULL.
     pub fn is_null(self) -> Expr<T, bool> {
-        self.map(|value| Ok(value.__value().is_none()))
+        self.map("is_null", |value| Ok(value.__value().is_none()))
     }
 
     /// Lift a non-null value into a nullable value; preserve existing NULLs.
     pub fn nullable(self) -> Expr<T, Option<V::Value>> {
-        self.map(|value| Ok(value.__value()))
+        self.map("nullable", |value| Ok(value.__value()))
     }
 
     /// Sort ascending with explicit NULL placement.
@@ -371,6 +404,7 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
 
     fn logical(self, rhs: impl IntoExpr<T, P>, decisive: bool) -> Self {
         let rhs = rhs.into_expr();
+        let operands = [self.fingerprint, rhs.fingerprint];
         let layouts = self.layouts.into_iter().chain(rhs.layouts).collect();
         Self::new(layouts, move |row, params| {
             let lhs = (self.evaluate)(row, params)?.__into_truth();
@@ -385,6 +419,7 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
             };
             Ok(P::__truth(result))
         })
+        .describe(if decisive { "or" } else { "and" }, &operands, ())
     }
 
     /// Evaluate only the selected branch. FALSE and UNKNOWN select `otherwise`.
@@ -395,6 +430,11 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
     ) -> Expr<T, V> {
         let when_true = when_true.into_expr();
         let otherwise = otherwise.into_expr();
+        let operands = [
+            self.fingerprint,
+            when_true.fingerprint,
+            otherwise.fingerprint,
+        ];
         let layouts = self
             .layouts
             .into_iter()
@@ -408,10 +448,11 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
                 (otherwise.evaluate)(row, params)
             }
         })
+        .describe("case", &operands, ())
     }
 
     pub(crate) fn predicate(self) -> Expr<T, Option<bool>> {
-        self.map(|value| Ok(value.__into_truth()))
+        self.map("predicate", |value| Ok(value.__into_truth()))
     }
 }
 
@@ -419,21 +460,29 @@ impl<T: 'static, P: Predicate> Not for Expr<T, P> {
     type Output = Self;
 
     fn not(self) -> Self {
-        self.map(|value| Ok(P::__truth(value.__into_truth().map(|v| !v))))
+        self.map("not", |value| {
+            Ok(P::__truth(value.__into_truth().map(|v| !v)))
+        })
     }
 }
 
 impl<T: 'static, V: Number> Expr<T, V> {
     /// Convert exactly to the requested numeric type, preserving NULL.
     pub fn cast<N: Numeric>(self) -> Expr<T, V::With<N>> {
-        self.map(|value| {
+        self.map("cast", |value| {
             let converted = value.__value().map(numeric::cast).transpose()?;
             Ok(V::__with(converted))
         })
     }
 
     fn arithmetic(self, rhs: impl IntoExpr<T, V>, op: Arithmetic) -> Self {
-        self.combine(rhs, move |a, b| {
+        let name = match op {
+            Arithmetic::Add => "add",
+            Arithmetic::Sub => "sub",
+            Arithmetic::Mul => "mul",
+            Arithmetic::Div => "div",
+        };
+        self.combine(name, rhs, move |a, b| {
             let value = a
                 .__value()
                 .zip(b.__value())
@@ -483,7 +532,11 @@ impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
 
 impl<T: Table, V: ScalarValue> From<Column<T, V>> for Expr<T, V> {
     fn from(column: Column<T, V>) -> Self {
-        Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone()))
+        Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone())).describe(
+            "column",
+            &[],
+            (column.index, column.name),
+        )
     }
 }
 
@@ -542,13 +595,13 @@ macro_rules! widen {
     ($from:ty, $to:ty, $convert:expr) => {
         impl<T: 'static> ComparisonOperand<T, $to, Widened> for Param<$from> {
             fn into_comparison_expr(self) -> Expr<T, $to> {
-                Expr::from(self).map(|value| Ok($convert(value)))
+                Expr::from(self).map("widen", |value| Ok($convert(value)))
             }
         }
 
         impl<T: Table> ComparisonOperand<T, $to, Widened> for Column<T, $from> {
             fn into_comparison_expr(self) -> Expr<T, $to> {
-                Expr::from(self).map(|value| Ok($convert(value)))
+                Expr::from(self).map("widen", |value| Ok($convert(value)))
             }
         }
     };

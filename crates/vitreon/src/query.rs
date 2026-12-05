@@ -120,12 +120,13 @@ impl<T: 'static> Query<T> {
             || {
                 let mut next = 0;
                 Box::new(move |data, _, work| {
-                    let Some(row) = data.rows::<T>().get(next) else {
+                    if next >= data.row_count::<T>() {
                         return Ok(None);
-                    };
+                    }
                     work.step()?;
+                    let row = data.row::<T>(next)?;
                     next += 1;
-                    Ok(Some(row.clone()))
+                    Ok(row)
                 })
             },
         )
@@ -136,7 +137,9 @@ impl<T: 'static> Query<T> {
     /// The temporary database builds the index on the first lookup for a table
     /// version and shares it across readers of that version. Lookup returns all
     /// equal non-NULL rows. A NULL argument matches no rows. A batched read
-    /// uses a scan so that all examined rows are subject to its work budget.
+    /// on a temporary table uses a scan so that cold index construction does
+    /// not bypass its work budget. Persistent indexed reads verify requested
+    /// pages and charge each examined row to the budget.
     pub fn lookup<V: ScalarValue>(column: Column<T, V>, value: Param<V>) -> Self
     where
         T: Table,
@@ -155,26 +158,30 @@ impl<T: 'static> Query<T> {
                         return Ok(None);
                     }
 
-                    let rows = data.rows::<T>();
-                    // A bounded read must account for scanning a cold table.
-                    // The indexed eager path may build an index for the whole version.
-                    if work.is_bounded() {
-                        for row in &rows[next..] {
-                            work.step()?;
-                            next += 1;
-                            if &row.get::<crate::EncodedRow>()[column.index] == value {
-                                return Ok(Some(row.clone()));
-                            }
-                        }
-                        return Ok(None);
+                    // A temporary cold index can scan its entire table.
+                    // Persistent index pages already exist and are read on demand.
+                    let scanning = work.is_bounded() && !data.has_stored_index::<T>();
+                    if !scanning && index_positions.is_none() {
+                        index_positions = Some(data.lookup_positions(column, value)?);
                     }
-
-                    let positions =
-                        index_positions.get_or_insert_with(|| data.lookup_positions(column, value));
-                    Ok(positions.get(next).map(|position| {
+                    loop {
+                        let position = if let Some(positions) = &index_positions {
+                            positions.at(next)?
+                        } else {
+                            (next < data.row_count::<T>()).then_some(next)
+                        };
+                        let Some(position) = position else {
+                            return Ok(None);
+                        };
+                        work.step()?;
+                        let row = data
+                            .row::<T>(position)?
+                            .expect("index position is in bounds");
                         next += 1;
-                        rows[*position].clone()
-                    }))
+                        if &row.get::<crate::EncodedRow>()[column.index] == value {
+                            return Ok(Some(row));
+                        }
+                    }
                 })
             },
         )

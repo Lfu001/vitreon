@@ -8,6 +8,10 @@ autotests = false
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 db = { package = "vitreon", path = "../vitreon" }
+tempfile = "3"
+
+[features]
+fault-injection = ["db/fault-injection"]
 
 [[test]]
 name = "typed_operations"
@@ -28,3 +32,7 @@ path = "tests/concurrency.rs"
 [[test]]
 name = "result_streams"
 path = "tests/result_streams.rs"
+
+[[test]]
+name = "durability"
+path = "tests/durability.rs"

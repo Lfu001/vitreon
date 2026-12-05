@@ -6,7 +6,7 @@ use std::{
 use crate::ExecutionError;
 
 mod sealed {
-    pub trait ScalarValue {}
+    pub trait ScalarValue: crate::persistent_scalar::Codec {}
 }
 
 /// A scalar that can be stored, bound, or returned by an expression.

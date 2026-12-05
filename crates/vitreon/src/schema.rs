@@ -2,7 +2,7 @@ use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
 use crate::{
     BindError, Constraints, EncodedParams, EncodedRow, EncodedScalar, Param, ScalarValue,
-    SchemaError,
+    SchemaError, StoredColumn, StoredTable,
 };
 
 // These types use exact identities at runtime, so their type parameters cannot be coerced.
@@ -16,6 +16,11 @@ pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
 pub trait Schema: Send + Sync + 'static {
     #[doc(hidden)]
     fn __table_ids() -> &'static [TypeId];
+
+    #[doc(hidden)]
+    fn __persistent_tables() -> Option<Vec<StoredTable>> {
+        None
+    }
 
     #[doc(hidden)]
     fn __validate_columns() -> Result<(), SchemaError> {
@@ -68,6 +73,11 @@ pub trait Table: Sized + Send + Sync + 'static {
 
     #[doc(hidden)]
     const __COLUMN_COUNT: usize = 0;
+
+    #[doc(hidden)]
+    fn __persistent_columns() -> Option<Vec<StoredColumn>> {
+        None
+    }
 
     #[doc(hidden)]
     fn __encode_row(&self) -> Result<EncodedRow, BindError> {

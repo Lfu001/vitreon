@@ -1,24 +1,32 @@
 use std::{
     any::TypeId,
+    borrow::Cow,
     collections::{HashMap, HashSet},
     future::poll_fn,
     marker::PhantomData,
+    path::PathBuf,
     sync::{Arc, Mutex},
-    task::Poll,
+    task::{Poll, Waker},
 };
 
 use crate::{
-    BeginError, Column, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared, RetryPolicy,
-    ScalarValue, Schema, Table, Transaction,
+    BeginError, Column, CommitError, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
+    ExecutionError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared, RequestId,
+    RequestStatus, RequestStatusError, RetryPolicy, ScalarValue, Schema, StorageError, Table,
+    Transaction,
     concurrency::{Locks, Owner, RowId},
+    persistent::{LookupPositions, Persistent, RequestLease, RowIdentities, StoredRows},
     schema::Invariant,
 };
 
 /// The location and lifetime of an embedded database.
 #[derive(Clone)]
-pub struct Target {
-    temporary: Arc<Mutex<Option<Arc<Store>>>>,
+pub struct Target(Location);
+
+#[derive(Clone)]
+enum Location {
+    Temporary(Arc<Mutex<Option<Arc<Store>>>>),
+    Path(PathBuf),
 }
 
 impl Target {
@@ -27,9 +35,19 @@ impl Target {
     /// The target and its clones refer to the same database once created. The
     /// data lives in this process while a target or database handle owns it.
     pub fn temporary() -> Self {
-        Self {
-            temporary: Arc::new(Mutex::new(None)),
-        }
+        Self(Location::Temporary(Arc::new(Mutex::new(None))))
+    }
+
+    /// Use a persistent database directory at an explicit path.
+    ///
+    /// Creation requires an existing, durable parent directory and refuses an
+    /// existing target. Use a private directory on a supported local filesystem.
+    /// The filesystem must provide atomic replacement and effective persistence
+    /// barriers through to the storage device. The path alone cannot establish
+    /// that those operating conditions hold. Persistence is implemented on
+    /// macOS and Linux.
+    pub fn path(path: impl Into<PathBuf>) -> Self {
+        Self(Location::Path(path.into()))
     }
 }
 
@@ -74,35 +92,32 @@ impl<S: Schema> Clone for Database<S> {
 impl<S: Schema> Database<S> {
     /// Create an empty database. Fails if the target already contains one.
     pub async fn create(target: &Target) -> Result<Self, CreateError> {
-        if target.temporary.lock().unwrap().is_some() {
-            return Err(CreateError::AlreadyExists);
-        }
-
-        S::__validate_columns()?;
-        let constraints = S::__constraints();
-        constraints.validate_schema::<S>()?;
-        let mut slot = target.temporary.lock().unwrap();
-        if slot.is_some() {
-            return Err(CreateError::AlreadyExists);
-        }
-        let store = Arc::new(Store {
-            schema: TypeId::of::<S>(),
-            state: Mutex::new(State {
-                data: Arc::new(Data {
-                    constraints: Arc::new(constraints),
-                    tables: HashMap::new(),
-                }),
-                locks: Locks::default(),
-            }),
-            sequences: Mutex::new(HashMap::new()),
-            identity: Arc::new(()),
-        });
-        *slot = Some(store.clone());
-        Ok(Self {
-            store,
-            read_only: false,
-            schema: PhantomData,
-        })
+        let store = match &target.0 {
+            Location::Temporary(slot) => {
+                if slot.lock().unwrap().is_some() {
+                    return Err(CreateError::AlreadyExists);
+                }
+                S::__validate_columns()?;
+                let constraints = S::__constraints();
+                constraints.validate_schema::<S>()?;
+                let mut slot = slot.lock().unwrap();
+                if slot.is_some() {
+                    return Err(CreateError::AlreadyExists);
+                }
+                let store = Arc::new(Store::new::<S>(
+                    Data::new(constraints),
+                    None,
+                    HashMap::new(),
+                ));
+                *slot = Some(store.clone());
+                store
+            }
+            Location::Path(path) => {
+                let (persistent, data) = Persistent::create::<S>(path, S::__constraints())?;
+                Arc::new(Store::new::<S>(data, Some(persistent), HashMap::new()))
+            }
+        };
+        Ok(Self::new(store, false))
     }
 
     /// Open an existing database, checking that its schema matches `S`.
@@ -116,21 +131,28 @@ impl<S: Schema> Database<S> {
     }
 
     fn open_with_access(target: &Target, read_only: bool) -> Result<Self, OpenError> {
-        let store = target
-            .temporary
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(OpenError::NotFound)?;
-        if store.schema != TypeId::of::<S>() {
-            return Err(OpenError::SchemaMismatch);
-        }
+        let store = match &target.0 {
+            Location::Temporary(slot) => {
+                let store = slot.lock().unwrap().clone().ok_or(OpenError::NotFound)?;
+                if store.schema != TypeId::of::<S>() {
+                    return Err(OpenError::SchemaMismatch);
+                }
+                store
+            }
+            Location::Path(path) => {
+                let (persistent, data, sequences) = Persistent::open::<S>(path, read_only)?;
+                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
+            }
+        };
+        Ok(Self::new(store, read_only))
+    }
 
-        Ok(Self {
+    fn new(store: Arc<Store>, read_only: bool) -> Self {
+        Self {
             store,
             read_only,
             schema: PhantomData,
-        })
+        }
     }
 
     /// Validate a logical pipeline for this database and prepare it for binding.
@@ -138,6 +160,7 @@ impl<S: Schema> Database<S> {
         &self,
         pipeline: &Pipeline<S, P, O>,
     ) -> Result<Prepared<S, P, O>, PrepareError> {
+        self.store.verify()?;
         if !pipeline
             .operation
             .tables()
@@ -167,11 +190,70 @@ impl<S: Schema> Database<S> {
         &self,
         retry_policy: RetryPolicy,
     ) -> Result<Transaction<S>, BeginError> {
+        self.begin_inner(retry_policy, None)
+    }
+
+    /// Return the verified status of a persistent commit request.
+    ///
+    /// After an unknown outcome, drop all handles and transactions for the
+    /// stopped database, reopen it read-write if recovery is needed, and
+    /// query the original ID. An error leaves the outcome unresolved.
+    pub async fn request_status(
+        &self,
+        request: RequestId,
+    ) -> Result<RequestStatus, RequestStatusError> {
+        self.store.request_status(request)
+    }
+
+    /// Start a transaction to retry the same logical request.
+    ///
+    /// Use the ID from a previous transaction on this database. This rejects
+    /// a committed or active request before recording or executing any new
+    /// commands. A retry must resubmit the same logical operations and inputs.
+    pub async fn begin_with_request(
+        &self,
+        request: RequestId,
+    ) -> Result<Transaction<S>, BeginError> {
+        self.begin_inner(RetryPolicy::default(), Some(request))
+    }
+
+    fn begin_inner(
+        &self,
+        retry_policy: RetryPolicy,
+        request: Option<RequestId>,
+    ) -> Result<Transaction<S>, BeginError> {
+        let (base, request) = self.store.begin(self.read_only, request)?;
         Ok(Transaction::new(
             self.store.clone(),
+            base,
             self.read_only,
             retry_policy,
+            request,
         ))
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn persistence_bytes_read(&self) -> u64 {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_ref()
+            .expect("persistent database")
+            .bytes_read()
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn observe_persistence(&self, observer: crate::persistence_testing::Observer) {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_mut()
+            .expect("persistent database")
+            .set_observer(observer);
     }
 }
 
@@ -185,6 +267,23 @@ pub(crate) struct Store {
 struct State {
     data: Arc<Data>,
     locks: Locks,
+    persistent: Option<Persistent>,
+}
+
+impl State {
+    fn stopped_waiters(&mut self) -> Vec<Arc<Waker>> {
+        if self.check_running().is_err() {
+            self.locks.take_waiters()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn check_running(&self) -> Result<(), StorageError> {
+        self.persistent
+            .as_ref()
+            .map_or(Ok(()), Persistent::check_running)
+    }
 }
 
 pub(crate) enum Admission {
@@ -194,6 +293,97 @@ pub(crate) enum Admission {
 }
 
 impl Store {
+    fn new<S: Schema>(
+        data: Data,
+        persistent: Option<Persistent>,
+        sequences: HashMap<TypeId, i64>,
+    ) -> Self {
+        Self {
+            schema: TypeId::of::<S>(),
+            state: Mutex::new(State {
+                data: Arc::new(data),
+                locks: Locks::default(),
+                persistent,
+            }),
+            sequences: Mutex::new(sequences),
+            identity: Arc::new(()),
+        }
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        read_only: bool,
+        id: Option<RequestId>,
+    ) -> Result<(Arc<Data>, Option<RequestLease>), BeginError> {
+        self.with_stop_notification(|state| {
+            let request = match &mut state.persistent {
+                Some(persistent) if read_only => {
+                    if id.is_some() {
+                        return Err(BeginError::ReadOnly);
+                    }
+                    persistent.verify()?;
+                    None
+                }
+                Some(persistent) => Some(RequestLease::new(self.clone(), persistent.register(id)?)),
+                None if id.is_some() => return Err(RequestStatusError::Temporary.into()),
+                None => None,
+            };
+            Ok((state.data.clone(), request))
+        })
+    }
+
+    pub(crate) fn release_request(&self, id: RequestId) {
+        if let Some(persistent) = &mut self.state.lock().unwrap().persistent {
+            persistent.release(id);
+        }
+    }
+
+    fn request_status(&self, id: RequestId) -> Result<RequestStatus, RequestStatusError> {
+        self.with_stop_notification(|state| {
+            state
+                .persistent
+                .as_mut()
+                .ok_or(RequestStatusError::Temporary)?
+                .status(id)
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), StorageError> {
+        self.with_stop_notification(|state| {
+            if let Some(persistent) = &mut state.persistent {
+                persistent.verify()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn check_running(&self) -> Result<(), StorageError> {
+        self.with_stop_notification(|state| state.check_running())
+    }
+
+    fn with_stop_notification<T, E: From<StorageError>>(
+        &self,
+        operation: impl FnOnce(&mut State) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (result, running, waiters) = {
+            let mut state = self.state.lock().unwrap();
+            let result = operation(&mut state);
+            let running = state.check_running();
+            let waiters = if running.is_err() {
+                state.locks.take_waiters()
+            } else {
+                Vec::new()
+            };
+            (result, running, waiters)
+        };
+        for waiter in waiters {
+            waiter.wake_by_ref();
+        }
+        // Keep the discovering operation's error. Drop an otherwise unused
+        // result outside the state mutex, since it may own a request lease.
+        result.and_then(|value| running.map(|()| value).map_err(E::from))
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<Data> {
         self.state.lock().unwrap().data.clone()
     }
@@ -206,13 +396,14 @@ impl Store {
         requested: Option<&HashSet<RowId>>,
         touched: &HashSet<RowId>,
         grant: bool,
-    ) -> Admission {
+    ) -> Result<Admission, ExecutionError> {
         poll_fn(|cx| {
             // Waker callbacks can run when it is cloned or dropped. Keep
             // those operations outside the state mutex.
             let waker = Arc::new(cx.waker().clone());
             let mut retired = None;
             let mut state = self.state.lock().unwrap();
+            state.check_running().map_err(ExecutionError::from)?;
             match state.locks.check(
                 owner,
                 requested.into_iter().flatten().chain(touched),
@@ -220,16 +411,16 @@ impl Store {
                 &mut retired,
             ) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(false) => Poll::Ready(Admission::Deadlock),
+                Poll::Ready(false) => Poll::Ready(Ok(Admission::Deadlock)),
                 Poll::Ready(true) => {
                     if (requested.is_some() || retired.is_some()) && !state.data.matches(base, deps)
                     {
-                        return Poll::Ready(Admission::Stale);
+                        return Poll::Ready(Ok(Admission::Stale));
                     }
                     if grant && let Some(requested) = requested {
                         state.locks.hold(owner, requested);
                     }
-                    Poll::Ready(Admission::Granted)
+                    Poll::Ready(Ok(Admission::Granted))
                 }
             }
         })
@@ -243,25 +434,38 @@ impl Store {
         deps: &HashSet<TypeId>,
         data: &Data,
         touched: &HashSet<RowId>,
-    ) -> Admission {
+        request: Option<RequestId>,
+    ) -> Result<Admission, CommitError> {
         poll_fn(|cx| {
             // Waker callbacks can run when it is cloned or dropped. Keep
             // those operations outside the state mutex.
             let waker = Arc::new(cx.waker().clone());
             let mut retired = None;
             let mut state = self.state.lock().unwrap();
+            state.check_running().map_err(|error| {
+                CommitError::NotCommitted(ExecutionError::Storage(error).into())
+            })?;
             match state
                 .locks
                 .check(owner, touched.iter(), &waker, &mut retired)
             {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(false) => Poll::Ready(Admission::Deadlock),
+                Poll::Ready(false) => Poll::Ready(Ok(Admission::Deadlock)),
                 Poll::Ready(true) => {
                     if !state.data.matches(base, deps) {
-                        return Poll::Ready(Admission::Stale);
+                        return Poll::Ready(Ok(Admission::Stale));
                     }
-                    Arc::make_mut(&mut state.data).apply(base, data);
-                    Poll::Ready(Admission::Granted)
+                    if let Some(request) = request {
+                        let mut successor = (*state.data).clone();
+                        successor.apply(base, data);
+                        let sequences = self.sequences.lock().unwrap();
+                        let persistent = state.persistent.as_mut().expect("persistent request");
+                        let committed = persistent.commit(request, &successor, &sequences)?;
+                        state.data = Arc::new(committed);
+                    } else {
+                        Arc::make_mut(&mut state.data).apply(base, data);
+                    }
+                    Poll::Ready(Ok(Admission::Granted))
                 }
             }
         })
@@ -269,29 +473,47 @@ impl Store {
     }
 
     pub(crate) fn release(&self, owner: Owner) {
-        let (_retired, wakers) = self.state.lock().unwrap().locks.release(owner);
-        for waker in wakers {
+        let (_retired, ready, stopped) = {
+            let mut state = self.state.lock().unwrap();
+            let stopped = state.stopped_waiters();
+            let (retired, ready) = state.locks.release(owner);
+            (retired, ready, stopped)
+        };
+        for waker in ready.into_iter().chain(stopped) {
             waker.wake_by_ref();
         }
     }
 
     pub(crate) fn reserve_identity(&self, table: TypeId) -> Result<i64, ExecutionError> {
+        let mut state = self.state.lock().unwrap();
+        state.check_running()?;
         let mut sequences = self.sequences.lock().unwrap();
         let sequence = sequences.entry(table).or_default();
-        *sequence = sequence
+        let next = sequence
             .checked_add(1)
             .ok_or(ExecutionError::IdentityExhausted)?;
-        Ok(*sequence)
+        if let Some(persistent) = &mut state.persistent {
+            persistent.reserve_identity(table, next)?;
+        }
+        *sequence = next;
+        Ok(next)
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Data {
-    constraints: Arc<Constraints>,
-    tables: HashMap<TypeId, Arc<TableData>>,
+    pub(crate) constraints: Arc<Constraints>,
+    pub(crate) tables: HashMap<TypeId, Arc<TableData>>,
 }
 
 impl Data {
+    pub(crate) fn new(constraints: Constraints) -> Self {
+        Self {
+            constraints: Arc::new(constraints),
+            tables: HashMap::new(),
+        }
+    }
+
     pub(crate) fn validate(
         &self,
         changed: TypeId,
@@ -307,7 +529,7 @@ impl Data {
     fn same_table(&self, other: &Self, table: &TypeId) -> bool {
         match (self.tables.get(table), other.tables.get(table)) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.version, &b.version),
             _ => false,
         }
     }
@@ -320,50 +542,158 @@ impl Data {
         }
     }
 
-    pub(crate) fn rows<T: Table>(&self) -> &[EvalRow] {
+    pub(crate) fn rows<T: Table>(&self) -> Result<Cow<'_, [EvalRow]>, ExecutionError> {
         self.tables
             .get(&TypeId::of::<T>())
-            .map_or(&[], |table| table.rows.as_slice())
+            .map_or(Ok(Cow::Borrowed(&[])), |table| table.rows())
     }
 
-    pub(crate) fn rows_mut<T: Table>(&mut self) -> &mut Vec<EvalRow> {
+    pub(crate) fn row_count<T: Table>(&self) -> usize {
+        self.tables
+            .get(&TypeId::of::<T>())
+            .map_or(0, |table| table.len())
+    }
+
+    pub(crate) fn row<T: Table>(&self, index: usize) -> Result<Option<EvalRow>, ExecutionError> {
+        self.tables
+            .get(&TypeId::of::<T>())
+            .map_or(Ok(None), |table| table.row(index))
+    }
+
+    pub(crate) fn rows_mut<T: Table>(&mut self) -> Result<&mut Vec<EvalRow>, ExecutionError> {
         let table = Arc::make_mut(self.tables.entry(TypeId::of::<T>()).or_default());
-        table.indexes.get_mut().unwrap().clear();
-        &mut table.rows
+        table.edit()
+    }
+
+    pub(crate) fn has_stored_index<T: Table>(&self) -> bool {
+        self.tables
+            .get(&TypeId::of::<T>())
+            .is_some_and(|table| matches!(table.rows, TableRows::Stored(_)))
     }
 
     pub(crate) fn lookup_positions<T: Table, V: ScalarValue>(
         &self,
         column: Column<T, V>,
         value: &EncodedScalar,
-    ) -> Arc<Vec<usize>> {
-        self.tables
-            .get(&TypeId::of::<T>())
-            .filter(|_| !value.is_null())
-            .and_then(|table| table.index(column.index).get(value).cloned())
-            .unwrap_or_default()
+    ) -> Result<LookupPositions, ExecutionError> {
+        self.tables.get(&TypeId::of::<T>()).map_or_else(
+            || Ok(LookupPositions::default()),
+            |table| table.lookup(column.index, value),
+        )
     }
 }
 
 type EqualityIndex = HashMap<EncodedScalar, Arc<Vec<usize>>>;
 
-#[derive(Default)]
-struct TableData {
-    rows: Vec<EvalRow>,
+#[derive(Clone)]
+enum TableRows {
+    Loaded(Vec<EvalRow>),
+    Stored(StoredRows),
+}
+
+pub(crate) struct TableData {
+    pub(crate) version: Arc<()>,
+    rows: TableRows,
     indexes: Mutex<HashMap<usize, Arc<EqualityIndex>>>,
+}
+
+impl Default for TableData {
+    fn default() -> Self {
+        Self {
+            version: Arc::new(()),
+            rows: TableRows::Loaded(Vec::new()),
+            indexes: Mutex::default(),
+        }
+    }
 }
 
 impl Clone for TableData {
     fn clone(&self) -> Self {
         Self {
+            version: self.version.clone(),
             rows: self.rows.clone(),
-            indexes: Mutex::new(HashMap::new()),
+            indexes: Mutex::default(),
         }
     }
 }
 
 impl TableData {
-    fn index(&self, column: usize) -> Arc<EqualityIndex> {
+    pub(crate) fn stored(rows: StoredRows, version: Arc<()>) -> Self {
+        Self {
+            version,
+            rows: TableRows::Stored(rows),
+            indexes: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> Result<Cow<'_, [EvalRow]>, ExecutionError> {
+        match &self.rows {
+            TableRows::Loaded(rows) => Ok(Cow::Borrowed(rows)),
+            TableRows::Stored(rows) => Self::materialize(rows).map(Cow::Owned),
+        }
+    }
+
+    pub(crate) fn identities(&self) -> RowIdentities {
+        match &self.rows {
+            TableRows::Loaded(rows) => {
+                RowIdentities::Existing(rows.iter().map(|row| row.id().clone()).collect())
+            }
+            TableRows::Stored(rows) => rows.identities(),
+        }
+    }
+
+    fn materialize(rows: &StoredRows) -> Result<Vec<EvalRow>, ExecutionError> {
+        (0..rows.len())
+            .map(|index| {
+                rows.row(index)
+                    .map(|row| row.expect("index comes from the same row count"))
+            })
+            .collect()
+    }
+
+    fn edit(&mut self) -> Result<&mut Vec<EvalRow>, ExecutionError> {
+        if let TableRows::Stored(rows) = &self.rows {
+            self.rows = TableRows::Loaded(Self::materialize(rows)?);
+        }
+        self.version = Arc::new(());
+        self.indexes.get_mut().unwrap().clear();
+        let TableRows::Loaded(rows) = &mut self.rows else {
+            unreachable!()
+        };
+        Ok(rows)
+    }
+
+    fn len(&self) -> usize {
+        match &self.rows {
+            TableRows::Loaded(rows) => rows.len(),
+            TableRows::Stored(rows) => rows.len(),
+        }
+    }
+
+    fn row(&self, index: usize) -> Result<Option<EvalRow>, ExecutionError> {
+        match &self.rows {
+            TableRows::Loaded(rows) => Ok(rows.get(index).cloned()),
+            TableRows::Stored(rows) => rows.row(index),
+        }
+    }
+
+    fn lookup(
+        &self,
+        column: usize,
+        value: &EncodedScalar,
+    ) -> Result<LookupPositions, ExecutionError> {
+        match &self.rows {
+            TableRows::Stored(rows) => rows.positions(column, value),
+            TableRows::Loaded(rows) => Ok(LookupPositions::Loaded(
+                self.index(rows, column)
+                    .get(value)
+                    .cloned()
+                    .unwrap_or_default(),
+            )),
+        }
+    }
+
+    fn index(&self, rows: &[EvalRow], column: usize) -> Arc<EqualityIndex> {
         if let Some(index) = self.indexes.lock().unwrap().get(&column) {
             return index.clone();
         }
@@ -371,7 +701,7 @@ impl TableData {
         // Build from this immutable row version without serializing scans of
         // other columns. Concurrent builders may share the first publication.
         let mut index = EqualityIndex::new();
-        for (position, row) in self.rows.iter().enumerate() {
+        for (position, row) in rows.iter().enumerate() {
             let field = &row.get::<EncodedRow>()[column];
             if !field.is_null() {
                 Arc::make_mut(index.entry(field.clone()).or_default()).push(position);

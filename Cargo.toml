@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/vitreon", "crates/vitreon-acceptance", "crates/vitreon-derive"]
+members = [
+    "crates/vitreon",
+    "crates/vitreon-acceptance",
+    "crates/vitreon-derive",
+    "crates/vitreon-storage",
+]
 resolver = "3"
 
 [workspace.package]

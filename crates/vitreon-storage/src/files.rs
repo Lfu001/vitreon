@@ -1,0 +1,574 @@
+use std::ffi::{CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use crate::format::{MANIFEST_SIZE, Manifest, ManifestError, Requests};
+use crate::{FaultPoint, Observer, StorageError, reader::Integrity};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
+    Current,
+    Sealed,
+    Intent,
+    Snapshot(u8),
+    StagedManifest,
+    StagedSnapshot,
+    Reservations,
+}
+
+impl Entry {
+    fn name(self) -> &'static CStr {
+        match self {
+            Self::Current => c"CURRENT",
+            Self::Sealed => c"SEALED",
+            Self::Intent => c"INTENT",
+            Self::Snapshot(0) => c"snapshot-0",
+            Self::Snapshot(_) => c"snapshot-1",
+            Self::StagedManifest => c"manifest.next",
+            Self::StagedSnapshot => c"snapshot.next",
+            Self::Reservations => c"identities",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Files {
+    path: PathBuf,
+    directory: File,
+    parent: Option<File>,
+    pub bytes_read: Arc<AtomicU64>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        // SAFETY: the owned directory descriptor remains live until after Drop.
+        // Explicit release also covers a process that inherited the open file
+        // description during fork and has not yet closed it at exec.
+        let _ = retry_unix(|| unsafe { libc::flock(self.directory.as_raw_fd(), libc::LOCK_UN) });
+    }
+}
+
+impl Files {
+    pub fn create(path: &Path) -> Result<Self, StorageError> {
+        let path = absolute(path)?;
+        let parent_path = path.parent().ok_or_else(|| {
+            io_error(
+                "resolve parent directory",
+                path.clone(),
+                io::ErrorKind::InvalidInput.into(),
+            )
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            io_error(
+                "resolve store directory name",
+                path.clone(),
+                io::ErrorKind::InvalidInput.into(),
+            )
+        })?;
+        let name = CString::new(name.as_bytes()).map_err(|source| {
+            io_error("encode store directory name", path.clone(), source.into())
+        })?;
+        let parent = open_directory(parent_path)
+            .map_err(|source| io_error("open parent directory", parent_path.into(), source))?;
+
+        Self::create_at(path, &name, parent)
+    }
+
+    pub fn create_reservations(&self) -> Result<Self, StorageError> {
+        let entry = Entry::Reservations;
+        let parent = self
+            .directory
+            .try_clone()
+            .map_err(|source| self.io("retain store directory", entry, source))?;
+        Self::create_at(self.path(entry), entry.name(), parent)
+    }
+
+    pub fn open_reservations(&self) -> Result<Self, StorageError> {
+        let entry = Entry::Reservations;
+        let directory = open_at(
+            &self.directory,
+            entry.name(),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                self.corruption(entry, "identity reservation store is missing")
+            } else {
+                self.io("open identity reservation store", entry, source)
+            }
+        })?;
+        Self::lock(self.path(entry), directory, None)
+    }
+
+    fn create_at(path: PathBuf, name: &CStr, parent: File) -> Result<Self, StorageError> {
+        // SAFETY: the descriptor and directory name remain valid for the call.
+        retry_unix(|| unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })
+            .map_err(|source| io_error("create store directory", path.clone(), source))?;
+        let directory = open_at(&parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .map_err(|source| io_error("open store directory", path.clone(), source))?;
+        Self::lock(path, directory, Some(parent))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        let path = absolute(path)?;
+        let directory = open_directory(&path)
+            .map_err(|source| io_error("open store directory", path.clone(), source))?;
+        Self::lock(path, directory, None)
+    }
+
+    fn lock(path: PathBuf, directory: File, parent: Option<File>) -> Result<Self, StorageError> {
+        // SAFETY: directory owns the descriptor for the duration of flock.
+        let result = retry_unix(|| unsafe {
+            libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+        });
+        if let Err(source) = result {
+            if source.kind() == io::ErrorKind::WouldBlock {
+                return Err(StorageError::Busy);
+            }
+            return Err(io_error("lock store directory", path, source));
+        }
+        Ok(Self {
+            path,
+            directory,
+            parent,
+            bytes_read: Arc::default(),
+        })
+    }
+
+    pub fn read_publication(&self, entry: Entry) -> Result<Manifest, StorageError> {
+        self.read_manifest(entry, self.open_evidence(entry)?)
+    }
+
+    pub fn intent(&self) -> Result<Option<Manifest>, StorageError> {
+        match self.open_file(Entry::Intent) {
+            Ok(file) => self.read_manifest(Entry::Intent, file).map(Some),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(self.io("open intent", Entry::Intent, source)),
+        }
+    }
+
+    fn open_evidence(&self, entry: Entry) -> Result<File, StorageError> {
+        self.open_file(entry).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                self.corruption(entry, "required publication file is missing")
+            } else {
+                self.io("open required file", entry, source)
+            }
+        })
+    }
+
+    pub fn snapshot(&self, manifest: &Manifest) -> Result<File, StorageError> {
+        let entry = Entry::Snapshot(manifest.slot());
+        let mut file = self.open_evidence(entry)?;
+        let embedded = self.snapshot_footer(entry, &mut file)?;
+        if manifest != &embedded {
+            return Err(self.corruption(entry, "snapshot footer does not match publication"));
+        }
+        Ok(file)
+    }
+
+    fn snapshot_footer(&self, entry: Entry, file: &mut File) -> Result<Manifest, StorageError> {
+        let len = self.file_len(entry, file)?;
+        if len < MANIFEST_SIZE as u64 {
+            return Err(self.corruption(entry, "snapshot footer is missing"));
+        }
+        file.seek(SeekFrom::End(-(MANIFEST_SIZE as i64)))
+            .map_err(|source| self.io("seek to snapshot footer", entry, source))?;
+        let mut bytes = [0; MANIFEST_SIZE];
+        self.read_exact(entry, file, &mut bytes)?;
+        let manifest = self.decode_manifest(entry, &bytes)?;
+        if !manifest.matches_snapshot_len(len) {
+            return Err(self.corruption(entry, "snapshot extent does not match its footer"));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| self.io("seek to snapshot start", entry, source))?;
+        Ok(manifest)
+    }
+
+    fn verify_inactive(&self, slot: u8) -> Result<(), StorageError> {
+        let entry = Entry::Snapshot(slot);
+        let mut file = match self.open_file(entry) {
+            Ok(file) => file,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(self.io("open inactive snapshot", entry, source)),
+        };
+        let manifest = self.snapshot_footer(entry, &mut file)?;
+        if manifest.slot() != slot {
+            return Err(self.corruption(entry, "snapshot footer belongs to a different slot"));
+        }
+        self.verify_snapshot(&manifest, &mut file).map(|_| ())
+    }
+
+    pub fn read_catalog(
+        &self,
+        manifest: &Manifest,
+        file: &mut File,
+    ) -> Result<Vec<u8>, StorageError> {
+        let entry = Entry::Snapshot(manifest.slot());
+        let mut bytes = self.allocate(manifest.catalog_len, entry)?;
+        file.seek(SeekFrom::Start(manifest.payload_len - manifest.catalog_len))
+            .map_err(|source| self.io("seek to catalog", entry, source))?;
+        self.read_exact(entry, file, &mut bytes)?;
+        if blake3::hash(&bytes) != manifest.catalog_hash {
+            return Err(self.corruption(entry, "snapshot catalog digest mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    pub fn read_payload(
+        &self,
+        manifest: &Manifest,
+        file: &mut File,
+    ) -> Result<Vec<u8>, StorageError> {
+        let entry = Entry::Snapshot(manifest.slot());
+        let mut bytes = self.allocate(manifest.payload_len, entry)?;
+        self.read_exact(entry, file, &mut bytes)?;
+        if blake3::hash(&bytes) != manifest.payload_hash {
+            return Err(self.corruption(entry, "snapshot payload digest mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    pub fn read_requests(
+        &self,
+        manifest: &Manifest,
+        file: &mut File,
+    ) -> Result<Requests, StorageError> {
+        let entry = Entry::Snapshot(manifest.slot());
+        file.seek(SeekFrom::Start(manifest.payload_len))
+            .map_err(|source| self.io("seek to request receipts", entry, source))?;
+        let mut bytes = self.allocate(manifest.requests_len(), entry)?;
+        self.read_exact(entry, file, &mut bytes)?;
+        if blake3::hash(&bytes) != manifest.requests_hash {
+            return Err(self.corruption(entry, "request receipt digest mismatch"));
+        }
+        Ok(Requests::from_bytes(bytes))
+    }
+
+    pub fn verify_snapshot(
+        &self,
+        manifest: &Manifest,
+        file: &mut File,
+    ) -> Result<Requests, StorageError> {
+        let entry = Entry::Snapshot(manifest.slot());
+        let mut remaining = manifest.payload_len;
+        let mut hash = blake3::Hasher::new();
+        let mut buffer = [0; 16 * 1024];
+        while remaining > 0 {
+            let len = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..len];
+            self.read_exact(entry, file, chunk)?;
+            hash.update(chunk);
+            remaining -= len as u64;
+        }
+        if hash.finalize() != manifest.payload_hash {
+            return Err(self.corruption(entry, "snapshot payload digest mismatch"));
+        }
+        self.read_requests(manifest, file)
+    }
+
+    pub fn stage_snapshot(
+        &self,
+        manifest: &Manifest,
+        payload: &[u8],
+        requests: &Requests,
+        integrity: &Integrity,
+        observer: &mut Observer<'_>,
+    ) -> Result<(), StorageError> {
+        // Keep an inactive image intact if a historical reader diagnosed it
+        // before the last reopen. A footer lets each slot be verified
+        // without retaining all old publication records.
+        self.verify_inactive(manifest.slot())?;
+        let stage = Entry::StagedSnapshot;
+        let mut file = self.create_stage(stage)?;
+        file.write_all(payload)
+            .map_err(|source| self.io("write snapshot", stage, source))?;
+        self.observe(observer, FaultPoint::SnapshotPayloadWritten, stage)?;
+        file.write_all(requests.bytes())
+            .map_err(|source| self.io("write request receipts", stage, source))?;
+        file.write_all(&manifest.encode())
+            .map_err(|source| self.io("write snapshot footer", stage, source))?;
+        self.sync_file(&file, stage)?;
+        let _publication = integrity.allow_publication()?;
+        self.rename(stage, Entry::Snapshot(manifest.slot()))
+    }
+
+    pub fn stage_manifest(&self, manifest: &Manifest, entry: Entry) -> Result<File, StorageError> {
+        let file = self.write_manifest(manifest)?;
+        self.install_manifest(entry)?;
+        Ok(file)
+    }
+
+    pub fn write_manifest(&self, manifest: &Manifest) -> Result<File, StorageError> {
+        let stage = Entry::StagedManifest;
+        let mut file = self.create_stage(stage)?;
+        file.write_all(&manifest.encode())
+            .map_err(|source| self.io("write publication record", stage, source))?;
+        self.sync_file(&file, stage)?;
+        Ok(file)
+    }
+
+    pub fn install_manifest(&self, entry: Entry) -> Result<(), StorageError> {
+        self.rename(Entry::StagedManifest, entry)
+    }
+
+    pub fn write_witness(&self, manifest: &Manifest) -> Result<(), StorageError> {
+        let witness = self.stage_manifest(manifest, Entry::Sealed)?;
+        self.seal(&witness, Entry::Sealed)
+    }
+
+    pub fn finish(&self, publication: &File) -> Result<(), StorageError> {
+        self.remove(Entry::Intent)
+            .map_err(|source| self.io("clear intent", Entry::Intent, source))?;
+        self.seal(publication, Entry::Current)
+    }
+
+    pub fn seal(&self, file: &File, entry: Entry) -> Result<(), StorageError> {
+        self.sync_directory()?;
+        self.sync_device(file, entry)
+    }
+
+    pub fn sync_parent_directory(&self) -> Result<(), StorageError> {
+        let parent = self.path.parent().expect("new store has a parent");
+        let directory = self.parent.as_ref().expect("create retains its parent");
+        sync_directory(directory)
+            .map_err(|source| io_error("sync parent directory", parent.into(), source))
+    }
+
+    pub fn sync_directory(&self) -> Result<(), StorageError> {
+        sync_directory(&self.directory)
+            .map_err(|source| io_error("sync store directory", self.path.clone(), source))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sync_device(&self, file: &File, entry: Entry) -> Result<(), StorageError> {
+        // Flush the volume after fsync pushes directory changes to the device cache.
+        // SAFETY: file owns a live regular-file descriptor. F_FULLFSYNC ignores its argument.
+        retry_unix(|| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC, 0) })
+            .map_err(|source| self.io("flush storage device", entry, source))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn sync_device(&self, _file: &File, _entry: Entry) -> Result<(), StorageError> {
+        // Linux fsync already includes the device cache flush.
+        Ok(())
+    }
+
+    pub fn observe(
+        &self,
+        observer: &mut Observer<'_>,
+        point: FaultPoint,
+        entry: Entry,
+    ) -> Result<(), StorageError> {
+        observer(point).map_err(|source| self.io("observe persistence boundary", entry, source))
+    }
+
+    pub fn corruption(&self, entry: Entry, detail: &'static str) -> StorageError {
+        StorageError::Corruption {
+            path: self.path(entry),
+            detail,
+        }
+    }
+
+    fn open_file(&self, entry: Entry) -> io::Result<File> {
+        open_at(
+            &self.directory,
+            entry.name(),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )
+    }
+
+    fn read_manifest(&self, entry: Entry, mut file: File) -> Result<Manifest, StorageError> {
+        if self.file_len(entry, &file)? != MANIFEST_SIZE as u64 {
+            return Err(self.corruption(entry, "incorrect publication record extent"));
+        }
+        let mut bytes = [0; MANIFEST_SIZE];
+        self.read_exact(entry, &mut file, &mut bytes)?;
+
+        self.decode_manifest(entry, &bytes)
+    }
+
+    fn decode_manifest(
+        &self,
+        entry: Entry,
+        bytes: &[u8; MANIFEST_SIZE],
+    ) -> Result<Manifest, StorageError> {
+        Manifest::decode(bytes).map_err(|error| match error {
+            ManifestError::Digest => self.corruption(entry, "publication record digest mismatch"),
+            ManifestError::Extent => {
+                self.corruption(entry, "publication snapshot extent overflows")
+            }
+            ManifestError::Unsupported => StorageError::UnsupportedFormat {
+                path: self.path(entry),
+            },
+        })
+    }
+
+    fn file_len(&self, entry: Entry, file: &File) -> Result<u64, StorageError> {
+        let metadata = file
+            .metadata()
+            .map_err(|source| self.io("inspect evidence", entry, source))?;
+        if !metadata.is_file() {
+            return Err(self.corruption(entry, "publication evidence is not a regular file"));
+        }
+        Ok(metadata.len())
+    }
+
+    fn allocate(&self, len: u64, entry: Entry) -> Result<Vec<u8>, StorageError> {
+        let len = usize::try_from(len)
+            .map_err(|source| self.io("allocate snapshot read", entry, io::Error::other(source)))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|source| self.io("allocate snapshot read", entry, io::Error::other(source)))?;
+        bytes.resize(len, 0);
+        Ok(bytes)
+    }
+
+    fn read_exact(
+        &self,
+        entry: Entry,
+        file: &mut File,
+        bytes: &mut [u8],
+    ) -> Result<(), StorageError> {
+        self.bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        file.read_exact(bytes).map_err(|source| {
+            if source.kind() == io::ErrorKind::UnexpectedEof {
+                self.corruption(entry, "publication evidence ended prematurely")
+            } else {
+                self.io("read publication evidence", entry, source)
+            }
+        })
+    }
+
+    fn create_stage(&self, entry: Entry) -> Result<File, StorageError> {
+        match self.remove(entry) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(self.io("remove unpublished file", entry, source)),
+        }
+        open_at(
+            &self.directory,
+            entry.name(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(|source| self.io("create staging file", entry, source))
+    }
+
+    fn sync_file(&self, file: &File, entry: Entry) -> Result<(), StorageError> {
+        #[cfg(target_os = "macos")]
+        return self.sync_device(file, entry);
+
+        #[cfg(target_os = "linux")]
+        file.sync_all()
+            .map_err(|source| self.io("sync file", entry, source))
+    }
+
+    fn rename(&self, from: Entry, to: Entry) -> Result<(), StorageError> {
+        let directory = self.directory.as_raw_fd();
+        // SAFETY: the descriptor and entry names remain valid for the call.
+        let result = unsafe {
+            libc::renameat(
+                directory,
+                from.name().as_ptr(),
+                directory,
+                to.name().as_ptr(),
+            )
+        };
+        unix_result(result).map_err(|source| self.io("publish file", to, source))
+    }
+
+    fn remove(&self, entry: Entry) -> io::Result<()> {
+        // SAFETY: the descriptor and entry name remain valid for the call.
+        let result =
+            unsafe { libc::unlinkat(self.directory.as_raw_fd(), entry.name().as_ptr(), 0) };
+        unix_result(result)
+    }
+
+    pub fn path(&self, entry: Entry) -> PathBuf {
+        self.path
+            .join(entry.name().to_str().expect("ASCII entry name"))
+    }
+
+    fn io(&self, operation: &'static str, entry: Entry, source: io::Error) -> StorageError {
+        io_error(operation, self.path(entry), source)
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, StorageError> {
+    std::path::absolute(path).map_err(|source| io_error("resolve store path", path.into(), source))
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn open_at(
+    directory: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<File> {
+    // SAFETY: the descriptor and entry name remain valid for the call.
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode,
+        )
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor and ownership passes to File.
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
+fn unix_result(result: libc::c_int) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn io_error(operation: &'static str, path: PathBuf, source: io::Error) -> StorageError {
+    StorageError::Io {
+        operation,
+        path,
+        source,
+    }
+}
+
+fn sync_directory(directory: &File) -> io::Result<()> {
+    // SAFETY: directory owns a live directory descriptor.
+    retry_unix(|| unsafe { libc::fsync(directory.as_raw_fd()) })
+}
+
+fn retry_unix(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        if call() == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}

@@ -520,7 +520,8 @@ fn eager_readback_keeps_the_original_borrow_and_error_enum() {
             | InvalidDecimalType
             | NonFiniteFloat
             | InexactResult
-            | InvalidConversion => false,
+            | InvalidConversion
+            | Storage(_) => false,
         }
     }
 

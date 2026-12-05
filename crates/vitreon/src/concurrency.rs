@@ -9,17 +9,21 @@ use crate::database::Store;
 
 /// Stable across updates and distinct from the values of a table row.
 #[derive(Clone)]
-pub(crate) struct RowId(Arc<()>);
+pub(crate) struct RowId(Arc<()>, usize);
 
 impl RowId {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::new(()), 0)
+    }
+
+    pub(crate) fn at(namespace: Arc<()>, index: usize) -> Self {
+        Self(namespace, index)
     }
 }
 
 impl PartialEq for RowId {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.1 == other.1 && Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -28,6 +32,7 @@ impl Eq for RowId {}
 impl Hash for RowId {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.0).hash(state);
+        self.1.hash(state);
     }
 }
 
@@ -117,6 +122,10 @@ impl Locks {
     pub(crate) fn hold(&mut self, owner: Owner, rows: &HashSet<RowId>) {
         self.rows
             .extend(rows.iter().cloned().map(|row| (row, owner)));
+    }
+
+    pub(crate) fn take_waiters(&mut self) -> Vec<Arc<Waker>> {
+        self.waits.drain().map(|(_, wait)| wait.waker).collect()
     }
 
     pub(crate) fn release(&mut self, owner: Owner) -> (Option<Arc<Waker>>, Vec<Arc<Waker>>) {

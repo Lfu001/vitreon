@@ -17,10 +17,17 @@
 //! Transactions are serializable. A conflicting attempt can be retried with
 //! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
 //! After successful [`Transaction::readback`], the application owns any retry.
-//! Temporary databases validate dependencies at table granularity, including
+//! Databases validate dependencies at table granularity, including
 //! empty reads, [indexed lookups](Query::lookup), and both sides of foreign
 //! keys. A change elsewhere in a table on which the transaction depends can
 //! cause it to retry.
+//!
+//! [Target::path] creates or opens a persistent database on supported local
+//! storage. A successful write commit survives an abnormal process or system
+//! shutdown, including power loss under the target's operating conditions.
+//! Save the transaction's [RequestId] before awaiting commit. If the response
+//! is lost, reopen the database and check [Database::request_status] before
+//! repeating a request. A read-only open reports when write recovery is needed.
 //!
 //! [`Select::for_update`] acquires row locks for transactions that need to
 //! coordinate competing updates. [`InsertBuilder::generated_identity`]
@@ -79,6 +86,8 @@ mod join;
 mod mutation;
 mod numeric;
 mod operation;
+mod persistent;
+mod persistent_scalar;
 mod query;
 mod row;
 mod scalar;
@@ -102,6 +111,9 @@ pub use numeric::{Number, Numeric};
 pub use operation::{
     Bound, Operation, Pipeline, PipelineDescriptor, Prepared, ReadOperation, WriteOperation,
 };
+pub use persistent::{RequestId, RequestStatus};
+#[doc(hidden)]
+pub use persistent::{StoredColumn, StoredTable};
 pub use query::{Projection, Query, Select};
 #[doc(hidden)]
 pub use row::{EncodedParams, EncodedRow, EncodedScalar, EvalRow};
@@ -113,3 +125,29 @@ pub use transaction::{
     RetryPolicy, Rows, Transaction, WriteTicket,
 };
 pub use vitreon_derive::{Params, Schema, Table};
+
+/// Fault observers for testing the real persistent commit path.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub mod persistence_testing {
+    use crate::{Database, Schema};
+    use std::io;
+
+    pub use vitreon_storage::FaultPoint;
+
+    pub(crate) type Observer = Box<dyn FnMut(FaultPoint) -> io::Result<()> + Send>;
+
+    /// Return the storage bytes requested by this database since open.
+    pub fn bytes_read<S: Schema>(database: &Database<S>) -> u64 {
+        database.persistence_bytes_read()
+    }
+
+    /// Install an observer on a persistent database. Callbacks must not reenter
+    /// the database. An error simulates failed I/O and stops that handle.
+    pub fn observe<S: Schema>(
+        database: &Database<S>,
+        observer: impl FnMut(FaultPoint) -> io::Result<()> + Send + 'static,
+    ) {
+        database.observe_persistence(Box::new(observer));
+    }
+}

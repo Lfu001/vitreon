@@ -4,10 +4,15 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Group, JoinRow, ScalarValue, concurrency::RowId};
+use crate::{
+    Group, JoinRow, ScalarValue,
+    concurrency::RowId,
+    persistent_scalar::{self, Value},
+};
 
 trait ErasedScalar: Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn persistent_value(&self) -> Value;
     fn equals(&self, other: &dyn ErasedScalar) -> bool;
     fn hash(&self, state: &mut dyn Hasher);
     fn is_null(&self) -> bool;
@@ -16,6 +21,10 @@ trait ErasedScalar: Send + Sync {
 impl<V: ScalarValue> ErasedScalar for V {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn persistent_value(&self) -> Value {
+        persistent_scalar::encode(self)
     }
 
     fn equals(&self, other: &dyn ErasedScalar) -> bool {
@@ -40,6 +49,10 @@ impl EncodedScalar {
     #[doc(hidden)]
     pub fn new<V: ScalarValue>(value: V) -> Self {
         Self(Arc::new(value))
+    }
+
+    pub(crate) fn persistent_value(&self) -> Value {
+        self.0.persistent_value()
     }
 
     pub(crate) fn get<V: ScalarValue>(&self) -> &V {
@@ -93,7 +106,11 @@ pub struct EvalRow(Arc<dyn Any + Send + Sync>, Option<RowId>);
 
 impl EvalRow {
     pub(crate) fn table(fields: EncodedRow) -> Self {
-        Self(Arc::new(fields), Some(RowId::new()))
+        Self::indexed_table(fields, RowId::new())
+    }
+
+    pub(crate) fn indexed_table(fields: EncodedRow, id: RowId) -> Self {
+        Self(Arc::new(fields), Some(id))
     }
 
     pub(crate) fn replacement(&self, fields: EncodedRow) -> Self {

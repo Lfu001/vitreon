@@ -226,7 +226,7 @@ fn insert<T: Table>(
     if rows.peek().is_none() {
         return Ok(0);
     }
-    let table = data.rows_mut::<T>();
+    let table = data.rows_mut::<T>()?;
     if !upsert {
         let before = table.len();
         table.extend(rows);
@@ -425,7 +425,7 @@ impl<T: Table> sealed::Write<u64> for Update<T> {
         touched: &mut HashSet<RowId>,
     ) -> Result<u64, ExecutionError> {
         let mut changes = Vec::new();
-        for (index, row) in data.rows::<T>().iter().enumerate() {
+        for (index, row) in data.rows::<T>()?.iter().enumerate() {
             if mutation_matches(row, params, &self.filters, touched)? {
                 let mut updated = row.get::<EncodedRow>().clone();
                 for assignment in &self.assignments {
@@ -436,7 +436,7 @@ impl<T: Table> sealed::Write<u64> for Update<T> {
         }
         let count = changes.len() as u64;
         if count != 0 {
-            let rows = data.rows_mut::<T>();
+            let rows = data.rows_mut::<T>()?;
             for (index, updated) in changes {
                 rows[index] = updated;
             }
@@ -494,14 +494,14 @@ impl<T: Table> sealed::Write<u64> for Delete<T> {
         touched: &mut HashSet<RowId>,
     ) -> Result<u64, ExecutionError> {
         let selected = data
-            .rows::<T>()
+            .rows::<T>()?
             .iter()
             .map(|row| mutation_matches(row, params, &self.filters, touched))
             .collect::<Result<Vec<_>, _>>()?;
         let count = selected.iter().filter(|selected| **selected).count();
         if count != 0 {
             let mut selected = selected.into_iter();
-            data.rows_mut::<T>()
+            data.rows_mut::<T>()?
                 .retain(|_| !selected.next().expect("one result per row"));
         }
         Ok(count as u64)
