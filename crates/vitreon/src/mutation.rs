@@ -5,9 +5,10 @@ use std::{
 };
 
 use crate::{
-    BindError, Column, EncodedParams, EncodedRow, EvalRow, ExecutionError, Expr, IntoExpr,
-    Operation, ParamLayout, Params, Predicate, PrepareError, ScalarValue, Table, WriteOperation,
-    database::Data, expression::matches, operation::sealed, schema::Invariant,
+    BindError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, Expr,
+    IntoExpr, Operation, Param, ParamLayout, Params, Predicate, PrepareError, ScalarValue, Table,
+    WriteOperation, concurrency::RowId, database::Data, expression::matches, operation::sealed,
+    schema::Invariant, transaction::IdentitySlot,
 };
 
 /// An insert or primary-key upsert awaiting its typed input mapping.
@@ -43,6 +44,18 @@ impl<T: Table> InsertBuilder<T> {
             slots: slots.__positions(),
             upsert: self.upsert,
             table: PhantomData,
+        }
+    }
+
+    /// Generate the value of a table's single `i64` primary key column.
+    ///
+    /// Supply each other column with [`IdentityInsert::value`]. The generated
+    /// key is the command's output if the transaction commits.
+    pub fn generated_identity(self, column: Column<T, i64>) -> IdentityInsert<T> {
+        IdentityInsert {
+            column,
+            upsert: self.upsert,
+            inputs: Vec::new(),
         }
     }
 
@@ -102,6 +115,80 @@ pub struct BatchInsert<T> {
     table: PhantomData<fn() -> T>,
 }
 
+/// An insert that returns a generated primary key as its committed output.
+///
+/// The first evaluation of each command reserves a key from the table's
+/// sequence. Automatic retries of that command reuse its reservation. Dropping
+/// or aborting the transaction may leave a gap, and commit order can differ
+/// from reservation order. An explicitly supplied primary key can conflict
+/// with the generated value, in which case normal constraint checking applies.
+pub struct IdentityInsert<T> {
+    column: Column<T, i64>,
+    upsert: bool,
+    inputs: Vec<(usize, TypeId, usize)>,
+}
+
+impl<T: Table> IdentityInsert<T> {
+    /// Map a non-identity column to a parameter of the same scalar type.
+    pub fn value<V: ScalarValue>(mut self, column: Column<T, V>, value: Param<V>) -> Self {
+        let (layout, source) = value.__slot();
+        self.inputs.push((column.index, layout, source));
+        self
+    }
+}
+
+impl<T: Table> sealed::Operation for IdentityInsert<T> {
+    fn tables(&self) -> Vec<TypeId> {
+        vec![TypeId::of::<T>()]
+    }
+
+    fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
+        if self.upsert {
+            return Err(PrepareError::IdentityUpsert);
+        }
+        if T::__PRIMARY_KEY_POSITIONS != [self.column.index] {
+            return Err(PrepareError::InvalidIdentityColumn);
+        }
+        let mut mapped = HashSet::from([self.column.index]);
+        for &(destination, layout, _) in &self.inputs {
+            if layout != params {
+                return Err(PrepareError::ParameterLayoutMismatch);
+            }
+            if destination >= T::__COLUMN_COUNT || !mapped.insert(destination) {
+                return Err(PrepareError::InvalidIdentityMapping);
+            }
+        }
+        if mapped.len() != T::__COLUMN_COUNT {
+            return Err(PrepareError::InvalidIdentityMapping);
+        }
+        Ok(())
+    }
+}
+
+#[allow(private_interfaces)]
+impl<T: Table> sealed::Write<i64> for IdentityInsert<T> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        identity: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<i64, ExecutionError> {
+        let id = identity.reserve(TypeId::of::<T>())?;
+        let mut row = vec![EncodedScalar::new(id); T::__COLUMN_COUNT];
+        for &(destination, _, source) in &self.inputs {
+            row[destination] = params.scalar(source).clone();
+        }
+        insert::<T>(data, [EvalRow::table(row)], false, touched)?;
+        Ok(id)
+    }
+}
+
+impl<T: Table> Operation for IdentityInsert<T> {}
+impl<T: Table> WriteOperation for IdentityInsert<T> {
+    type Output = i64;
+}
+
 fn validate_upsert<T: Table>(upsert: bool) -> Result<(), PrepareError> {
     if upsert && T::__PRIMARY_KEY_POSITIONS.is_empty() {
         return Err(PrepareError::MissingPrimaryKey);
@@ -113,6 +200,7 @@ fn insert<T: Table>(
     data: &mut Data,
     rows: impl IntoIterator<Item = EvalRow>,
     upsert: bool,
+    touched: &mut HashSet<RowId>,
 ) -> Result<u64, ExecutionError> {
     let mut rows = rows.into_iter().peekable();
     if rows.peek().is_none() {
@@ -138,11 +226,14 @@ fn insert<T: Table>(
     for row in rows {
         let key = primary_key::<T>(&row)?.expect("upserts have a primary key");
         let index = existing.get(&key);
+        if let Some(&index) = index {
+            touched.insert(table[index].id().clone());
+        }
         if !seen.insert(key) {
             return Err(ExecutionError::DuplicatePrimaryKey);
         }
         if let Some(&index) = index {
-            table[index] = row;
+            table[index] = table[index].replacement(row.get::<EncodedRow>().clone());
         } else {
             table.push(row);
         }
@@ -180,13 +271,19 @@ fn validate_primary_key<T: Table>(rows: &[EvalRow]) -> Result<(), ExecutionError
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Insert<T> {
-    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        _: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<u64, ExecutionError> {
         let row: EncodedRow = self
             .slots
             .iter()
             .map(|&(_, index)| params.scalar(index).clone())
             .collect();
-        insert::<T>(data, [EvalRow::table(row)], self.upsert)
+        insert::<T>(data, [EvalRow::table(row)], self.upsert, touched)
     }
 }
 
@@ -207,11 +304,22 @@ impl<T: Table> sealed::Operation for Insert<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for BatchInsert<T> {
-    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        _: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<u64, ExecutionError> {
         let EncodedParams::Batch(rows) = params else {
             unreachable!("batch parameter layout validated");
         };
-        insert::<T>(data, rows.iter().cloned().map(EvalRow::table), self.upsert)
+        insert::<T>(
+            data,
+            rows.iter().cloned().map(EvalRow::table),
+            self.upsert,
+            touched,
+        )
     }
 }
 
@@ -227,6 +335,19 @@ impl<T: Table> sealed::Operation for BatchInsert<T> {
         }
         Ok(())
     }
+}
+
+fn mutation_matches<T: 'static>(
+    row: &EvalRow,
+    params: &EncodedParams,
+    filters: &[Expr<T, Option<bool>>],
+    touched: &mut HashSet<RowId>,
+) -> Result<bool, ExecutionError> {
+    let matched = matches(row, params, filters);
+    if matched != Ok(false) {
+        touched.insert(row.id().clone());
+    }
+    matched
 }
 
 type Validate = dyn Fn(TypeId) -> Result<(), PrepareError> + Send + Sync;
@@ -276,15 +397,21 @@ impl<T: Table> Update<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Update<T> {
-    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        _: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<u64, ExecutionError> {
         let mut changes = Vec::new();
         for (index, row) in data.rows::<T>().iter().enumerate() {
-            if matches(row, params, &self.filters)? {
+            if mutation_matches(row, params, &self.filters, touched)? {
                 let mut updated = row.get::<EncodedRow>().clone();
                 for assignment in &self.assignments {
                     (assignment.apply)(row, params, &mut updated)?;
                 }
-                changes.push((index, EvalRow::table(updated)));
+                changes.push((index, row.replacement(updated)));
             }
         }
         let count = changes.len() as u64;
@@ -339,11 +466,17 @@ impl<T: Table> Delete<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Write<u64> for Delete<T> {
-    fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<u64, ExecutionError> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        _: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<u64, ExecutionError> {
         let selected = data
             .rows::<T>()
             .iter()
-            .map(|row| matches(row, params, &self.filters))
+            .map(|row| mutation_matches(row, params, &self.filters, touched))
             .collect::<Result<Vec<_>, _>>()?;
         let count = selected.iter().filter(|selected| **selected).count();
         if count != 0 {

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Group, JoinRow, ScalarValue};
+use crate::{Group, JoinRow, ScalarValue, concurrency::RowId};
 
 trait ErasedScalar: Send + Sync {
     fn as_any(&self) -> &dyn Any;
@@ -89,21 +89,29 @@ impl EncodedParams {
 /// joined pair, or a group constructed by the query engine.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct EvalRow(Arc<dyn Any + Send + Sync>);
+pub struct EvalRow(Arc<dyn Any + Send + Sync>, Option<RowId>);
 
 impl EvalRow {
     pub(crate) fn table(fields: EncodedRow) -> Self {
-        Self(Arc::new(fields))
+        Self(Arc::new(fields), Some(RowId::new()))
+    }
+
+    pub(crate) fn replacement(&self, fields: EncodedRow) -> Self {
+        Self(Arc::new(fields), self.1.clone())
+    }
+
+    pub(crate) fn id(&self) -> &RowId {
+        self.1.as_ref().expect("a table row has an identity")
     }
 
     pub(crate) fn join<L: Send + Sync + 'static, R: Send + Sync + 'static>(
         pair: JoinRow<L, R>,
     ) -> Self {
-        Self(Arc::new(pair))
+        Self(Arc::new(pair), None)
     }
 
     pub(crate) fn group<T: 'static, K: Send + Sync + 'static>(group: Group<T, K>) -> Self {
-        Self(Arc::new(group))
+        Self(Arc::new(group), None)
     }
 
     pub(crate) fn get<T: 'static>(&self) -> &T {

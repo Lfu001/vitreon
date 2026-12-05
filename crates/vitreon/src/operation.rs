@@ -1,8 +1,8 @@
-use std::{any::TypeId, marker::PhantomData, sync::Arc};
+use std::{any::TypeId, collections::HashSet, marker::PhantomData, sync::Arc};
 
 use crate::{
     BindError, EncodedParams, ExecutionError, ParamLayout, Params, PrepareError, Schema,
-    database::Data, schema::Invariant,
+    concurrency::RowId, database::Data, schema::Invariant, transaction::IdentitySlot,
 };
 
 /// A logical operation and the layout for its bound inputs.
@@ -94,10 +94,25 @@ pub(crate) mod sealed {
     }
 
     pub trait Read<R>: Operation {
-        fn execute(&self, data: &Data, params: &EncodedParams) -> Result<Vec<R>, ExecutionError>;
+        fn locks_rows(&self) -> bool {
+            false
+        }
+
+        fn execute(
+            &self,
+            data: &Data,
+            params: &EncodedParams,
+            locked: &mut Option<HashSet<RowId>>,
+        ) -> Result<Vec<R>, ExecutionError>;
     }
 
     pub trait Write<R>: Operation {
-        fn execute(&self, data: &mut Data, params: &EncodedParams) -> Result<R, ExecutionError>;
+        fn execute(
+            &self,
+            data: &mut Data,
+            params: &EncodedParams,
+            identity: &mut IdentitySlot<'_>,
+            touched: &mut HashSet<RowId>,
+        ) -> Result<R, ExecutionError>;
     }
 }

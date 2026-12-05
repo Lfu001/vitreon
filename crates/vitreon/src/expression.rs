@@ -16,7 +16,7 @@ use crate::{
 /// A typed reference to a column from table `T` with scalar type `V`.
 pub struct Column<T, V> {
     pub(crate) name: &'static str,
-    index: usize,
+    pub(crate) index: usize,
     types: Invariant<(T, V)>,
 }
 

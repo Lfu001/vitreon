@@ -67,6 +67,9 @@ pub trait Table: Sized + Send + Sync + 'static {
     const __PRIMARY_KEY_POSITIONS: &'static [usize] = &[];
 
     #[doc(hidden)]
+    const __COLUMN_COUNT: usize = 0;
+
+    #[doc(hidden)]
     fn __encode_row(&self) -> Result<EncodedRow, BindError> {
         Err(BindError::MissingEncoding)
     }

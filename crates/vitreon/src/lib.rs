@@ -10,6 +10,15 @@
 //! Transactions are serializable. A conflicting attempt can be retried with
 //! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
 //! After successful [`Transaction::readback`], the application owns any retry.
+//! Temporary databases validate dependencies at table granularity, including
+//! empty reads, [indexed lookups](Query::lookup), and both sides of foreign
+//! keys. A change elsewhere in a table on which the transaction depends can
+//! cause it to retry.
+//!
+//! [`Select::for_update`] acquires row locks for transactions that need to
+//! coordinate competing updates. [`InsertBuilder::generated_identity`]
+//! reserves a primary key once per executed command and reuses it across
+//! attempts. Aborted transactions can leave gaps in the generated keys.
 //!
 //! Queries use Rust's `Option<T>` for nullable columns and choose a null order
 //! for each nullable sort term. Use an explicit sort and enough tie-breakers
@@ -53,6 +62,7 @@
 
 extern crate self as vitreon;
 
+mod concurrency;
 mod constraint;
 mod database;
 mod errors;
@@ -79,7 +89,7 @@ pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
 pub use join::{Optional, Present};
 #[doc(hidden)]
 pub use mutation::InsertSlots;
-pub use mutation::{Batch, BatchInsert, Delete, Insert, InsertBuilder, Update};
+pub use mutation::{Batch, BatchInsert, Delete, IdentityInsert, Insert, InsertBuilder, Update};
 pub use numeric::{Number, Numeric};
 pub use operation::{
     Bound, Operation, Pipeline, PipelineDescriptor, Prepared, ReadOperation, WriteOperation,

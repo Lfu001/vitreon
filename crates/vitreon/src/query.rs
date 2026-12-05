@@ -3,6 +3,7 @@ use std::{any::TypeId, cmp::Ordering, collections::HashSet, hash::Hash};
 use crate::{
     Column, EncodedParams, EvalRow, ExecutionError, Expr, Operation, Order, Param, Predicate,
     PrepareError, ReadOperation, ScalarValue, Table,
+    concurrency::RowId,
     database::Data,
     expression::{SortValue, matches},
     operation::sealed,
@@ -129,6 +130,27 @@ impl<T: 'static> Query<T> {
         )
     }
 
+    /// Find table rows by equality with a bound value using a column index.
+    ///
+    /// The temporary database builds the index on the first lookup for a table
+    /// version and shares it across readers of that version. Lookup returns all
+    /// equal non-NULL rows. A NULL argument matches no rows.
+    pub fn lookup<V: ScalarValue>(column: Column<T, V>, value: Param<V>) -> Self
+    where
+        T: Table,
+    {
+        Self::new(
+            vec![TypeId::of::<T>()],
+            move |layout| value.__validate_layout(layout),
+            move |data, params, consume| {
+                for row in data.lookup(column, value.get(params)) {
+                    consume(row)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     /// Keep only rows whose predicate is TRUE.
     pub fn filter(mut self, predicate: Expr<T, impl Predicate>) -> Self {
         self.filters.push(predicate.predicate());
@@ -144,6 +166,7 @@ impl<T: 'static> Query<T> {
             distinct: None,
             offset: 0,
             limit: usize::MAX,
+            lock_rows: false,
         }
     }
 
@@ -161,16 +184,33 @@ impl<T: 'static> Query<T> {
         params: &EncodedParams,
         consume: &mut Consumer,
     ) -> Result<(), ExecutionError> {
-        (self.scan)(data, params, &mut |row| {
-            if matches(row, params, &self.filters)? {
-                consume(row)?;
-            }
-            Ok(())
-        })
+        self.scan_reporting_filter_errors(data, params, consume, |_| {})
+    }
+
+    fn scan_reporting_filter_errors(
+        &self,
+        data: &Data,
+        params: &EncodedParams,
+        consume: &mut Consumer,
+        mut failed: impl FnMut(&EvalRow),
+    ) -> Result<(), ExecutionError> {
+        (self.scan)(
+            data,
+            params,
+            &mut |row| match matches(row, params, &self.filters) {
+                Ok(true) => consume(row),
+                Ok(false) => Ok(()),
+                Err(error) => {
+                    failed(row);
+                    Err(error)
+                }
+            },
+        )
     }
 }
 
-type Distinct<R> = fn(&mut Vec<R>);
+type Selected<R> = (R, Option<RowId>);
+type Distinct<R> = fn(&mut Vec<Selected<R>>);
 
 /// A typed selection from a table, join, or grouped source.
 pub struct Select<T, R> {
@@ -180,6 +220,7 @@ pub struct Select<T, R> {
     distinct: Option<Distinct<R>>,
     offset: usize,
     limit: usize,
+    lock_rows: bool,
 }
 
 impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
@@ -211,7 +252,7 @@ impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
     {
         self.distinct = Some(|rows| {
             let mut seen = HashSet::new();
-            rows.retain(|row| seen.insert(row.clone()));
+            rows.retain(|(row, _)| seen.insert(row.clone()));
         });
         self
     }
@@ -224,19 +265,67 @@ impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
     }
 }
 
+impl<T: Table, R: Send + Sync + 'static> Select<T, R> {
+    /// Lock the base rows supplying this selection until the transaction ends.
+    ///
+    /// A competing locking selection or mutation of a locked row waits
+    /// asynchronously. Ordinary reads use their serializable snapshots while
+    /// locks are held. Only the rows retained after sorting, distinct and
+    /// pagination are locked, with the first occurrence representing each
+    /// distinct value. An empty result locks no rows. Predicate and absent
+    /// key dependencies are still checked for serializability. Recording a
+    /// locking selection requires a transaction on a writable handle.
+    pub fn for_update(mut self) -> Self {
+        self.lock_rows = true;
+        self
+    }
+}
+
 #[allow(private_interfaces)]
 impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
-    fn execute(&self, data: &Data, params: &EncodedParams) -> Result<Vec<R>, ExecutionError> {
-        let mut selected = Vec::<(Vec<SortValue>, R)>::new();
-        self.source.scan(data, params, &mut |row| {
-            let keys = self
-                .order
-                .iter()
-                .map(|term| (term.key)(row, params))
-                .collect::<Result<_, _>>()?;
-            selected.push((keys, self.projection.__project(row, params)?));
-            Ok(())
-        })?;
+    fn locks_rows(&self) -> bool {
+        self.lock_rows
+    }
+
+    fn execute(
+        &self,
+        data: &Data,
+        params: &EncodedParams,
+        locked: &mut Option<HashSet<RowId>>,
+    ) -> Result<Vec<R>, ExecutionError> {
+        let mut selected = Vec::<(Vec<SortValue>, Selected<R>)>::new();
+        let mut failed_projection = None;
+        let mut failed_filter = None;
+        let scanned = self.source.scan_reporting_filter_errors(
+            data,
+            params,
+            &mut |row| {
+                failed_projection = self.lock_rows.then(|| row.id().clone());
+                let keys = self
+                    .order
+                    .iter()
+                    .map(|term| (term.key)(row, params))
+                    .collect::<Result<_, _>>()?;
+                let projected = self.projection.__project(row, params)?;
+                selected.push((keys, (projected, failed_projection.take())));
+                Ok(())
+            },
+            |row| failed_filter = self.lock_rows.then(|| row.id().clone()),
+        );
+        if let Err(error) = scanned {
+            if self.lock_rows {
+                // A failed selection has no final page. Its prospective locks
+                // include visited matches and the row that failed evaluation.
+                locked.get_or_insert_with(HashSet::new).extend(
+                    selected
+                        .into_iter()
+                        .filter_map(|(_, (_, id))| id)
+                        .chain(failed_projection)
+                        .chain(failed_filter),
+                );
+            }
+            return Err(error);
+        }
 
         if !self.order.is_empty() {
             selected.sort_by(|(a, _), (b, _)| {
@@ -252,10 +341,19 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
         if let Some(distinct) = self.distinct {
             distinct(&mut rows);
         }
+        if self.lock_rows {
+            locked.get_or_insert_with(HashSet::new);
+        }
         Ok(rows
             .into_iter()
             .skip(self.offset)
             .take(self.limit)
+            .map(|(row, id)| {
+                if let Some(id) = id {
+                    locked.as_mut().expect("locking select").insert(id);
+                }
+                row
+            })
             .collect())
     }
 }

@@ -231,6 +231,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
             });
         }
     }
+    let column_count = names.len();
     let key_name = helpers.fresh("PrimaryKey");
     let (key_definition, key_type, key_value) = if key_names.is_empty() {
         (quote!(), quote!(()), quote!(::core::option::Option::None))
@@ -283,6 +284,7 @@ fn expand_table(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) -> 
                 type Columns = #columns_type;
                 type PrimaryKey = #key_type;
                 const __PRIMARY_KEY_POSITIONS: &'static [usize] = &[#(#key_positions,)*];
+                const __COLUMN_COUNT: usize = #column_count;
 
                 fn __primary_key(&self) -> ::core::option::Option<Self::PrimaryKey> {
                     #key_value

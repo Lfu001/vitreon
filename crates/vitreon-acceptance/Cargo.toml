@@ -20,3 +20,7 @@ path = "tests/relational.rs"
 [[test]]
 name = "transaction_retries"
 path = "tests/transaction_retries.rs"
+
+[[test]]
+name = "concurrency"
+path = "tests/concurrency.rs"

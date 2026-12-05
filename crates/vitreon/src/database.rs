@@ -1,13 +1,18 @@
 use std::{
     any::TypeId,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    future::poll_fn,
     marker::PhantomData,
     sync::{Arc, Mutex},
+    task::Poll,
 };
 
 use crate::{
-    BeginError, Constraints, CreateError, EvalRow, ExecutionError, OpenError, Operation, Params,
-    Pipeline, PrepareError, Prepared, RetryPolicy, Schema, Table, Transaction, schema::Invariant,
+    BeginError, Column, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
+    ExecutionError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared, RetryPolicy,
+    ScalarValue, Schema, Table, Transaction,
+    concurrency::{Locks, Owner, RowId},
+    schema::Invariant,
 };
 
 /// The location and lifetime of an embedded database.
@@ -82,10 +87,14 @@ impl<S: Schema> Database<S> {
         }
         let store = Arc::new(Store {
             schema: TypeId::of::<S>(),
-            state: Mutex::new(Arc::new(Data {
-                constraints: Arc::new(constraints),
-                tables: HashMap::new(),
-            })),
+            state: Mutex::new(State {
+                data: Arc::new(Data {
+                    constraints: Arc::new(constraints),
+                    tables: HashMap::new(),
+                }),
+                locks: Locks::default(),
+            }),
+            sequences: Mutex::new(HashMap::new()),
             identity: Arc::new(()),
         });
         *slot = Some(store.clone());
@@ -168,44 +177,222 @@ impl<S: Schema> Database<S> {
 
 pub(crate) struct Store {
     schema: TypeId,
-    state: Mutex<Arc<Data>>,
+    state: Mutex<State>,
+    sequences: Mutex<HashMap<TypeId, i64>>,
     pub(crate) identity: Arc<()>,
+}
+
+struct State {
+    data: Arc<Data>,
+    locks: Locks,
+}
+
+pub(crate) enum Admission {
+    Granted,
+    Stale,
+    Deadlock,
 }
 
 impl Store {
     pub(crate) fn snapshot(&self) -> Arc<Data> {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap().data.clone()
     }
 
-    pub(crate) fn publish(&self, base: &Arc<Data>, data: Data) -> bool {
-        let mut current = self.state.lock().unwrap();
-        if Arc::ptr_eq(&current, base) {
-            *current = Arc::new(data);
-            return true;
+    pub(crate) async fn admit(
+        &self,
+        owner: Owner,
+        base: &Data,
+        deps: &HashSet<TypeId>,
+        requested: Option<&HashSet<RowId>>,
+        touched: &HashSet<RowId>,
+        grant: bool,
+    ) -> Admission {
+        poll_fn(|cx| {
+            // Waker callbacks can run when it is cloned or dropped. Keep
+            // those operations outside the state mutex.
+            let waker = Arc::new(cx.waker().clone());
+            let mut retired = None;
+            let mut state = self.state.lock().unwrap();
+            match state.locks.check(
+                owner,
+                requested.into_iter().flatten().chain(touched),
+                &waker,
+                &mut retired,
+            ) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(false) => Poll::Ready(Admission::Deadlock),
+                Poll::Ready(true) => {
+                    if (requested.is_some() || retired.is_some()) && !state.data.matches(base, deps)
+                    {
+                        return Poll::Ready(Admission::Stale);
+                    }
+                    if grant && let Some(requested) = requested {
+                        state.locks.hold(owner, requested);
+                    }
+                    Poll::Ready(Admission::Granted)
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn publish(
+        &self,
+        owner: Owner,
+        base: &Data,
+        deps: &HashSet<TypeId>,
+        data: &Data,
+        touched: &HashSet<RowId>,
+    ) -> Admission {
+        poll_fn(|cx| {
+            // Waker callbacks can run when it is cloned or dropped. Keep
+            // those operations outside the state mutex.
+            let waker = Arc::new(cx.waker().clone());
+            let mut retired = None;
+            let mut state = self.state.lock().unwrap();
+            match state
+                .locks
+                .check(owner, touched.iter(), &waker, &mut retired)
+            {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(false) => Poll::Ready(Admission::Deadlock),
+                Poll::Ready(true) => {
+                    if !state.data.matches(base, deps) {
+                        return Poll::Ready(Admission::Stale);
+                    }
+                    Arc::make_mut(&mut state.data).apply(base, data);
+                    Poll::Ready(Admission::Granted)
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) fn release(&self, owner: Owner) {
+        let (_retired, wakers) = self.state.lock().unwrap().locks.release(owner);
+        for waker in wakers {
+            waker.wake_by_ref();
         }
-        false
+    }
+
+    pub(crate) fn reserve_identity(&self, table: TypeId) -> Result<i64, ExecutionError> {
+        let mut sequences = self.sequences.lock().unwrap();
+        let sequence = sequences.entry(table).or_default();
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or(ExecutionError::IdentityExhausted)?;
+        Ok(*sequence)
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Data {
     constraints: Arc<Constraints>,
-    tables: HashMap<TypeId, Arc<Vec<EvalRow>>>,
+    tables: HashMap<TypeId, Arc<TableData>>,
 }
 
 impl Data {
-    pub(crate) fn validate(&self, changed: TypeId) -> Result<(), ExecutionError> {
-        self.constraints.validate_data(self, changed)
+    pub(crate) fn validate(
+        &self,
+        changed: TypeId,
+        deps: &mut HashSet<TypeId>,
+    ) -> Result<(), ExecutionError> {
+        self.constraints.validate_data(self, changed, deps)
+    }
+
+    fn matches(&self, base: &Self, deps: &HashSet<TypeId>) -> bool {
+        deps.iter().all(|table| self.same_table(base, table))
+    }
+
+    fn same_table(&self, other: &Self, table: &TypeId) -> bool {
+        match (self.tables.get(table), other.tables.get(table)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn apply(&mut self, base: &Self, staged: &Self) {
+        for (table, rows) in &staged.tables {
+            if !base.same_table(staged, table) {
+                self.tables.insert(*table, rows.clone());
+            }
+        }
     }
 
     pub(crate) fn rows<T: Table>(&self) -> &[EvalRow] {
         self.tables
             .get(&TypeId::of::<T>())
-            .map_or(&[], |rows| rows.as_slice())
+            .map_or(&[], |table| table.rows.as_slice())
     }
 
     pub(crate) fn rows_mut<T: Table>(&mut self) -> &mut Vec<EvalRow> {
-        let rows = self.tables.entry(TypeId::of::<T>()).or_default();
-        Arc::make_mut(rows)
+        let table = Arc::make_mut(self.tables.entry(TypeId::of::<T>()).or_default());
+        table.indexes.get_mut().unwrap().clear();
+        &mut table.rows
+    }
+
+    pub(crate) fn lookup<T: Table, V: ScalarValue>(
+        &self,
+        column: Column<T, V>,
+        value: V,
+    ) -> impl Iterator<Item = &EvalRow> {
+        let value = EncodedScalar::new(value);
+        self.tables
+            .get(&TypeId::of::<T>())
+            .filter(|_| !value.is_null())
+            .into_iter()
+            .flat_map(move |table| table.lookup(column.index, &value))
+    }
+}
+
+type EqualityIndex = HashMap<EncodedScalar, Arc<Vec<usize>>>;
+
+#[derive(Default)]
+struct TableData {
+    rows: Vec<EvalRow>,
+    indexes: Mutex<HashMap<usize, Arc<EqualityIndex>>>,
+}
+
+impl Clone for TableData {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            indexes: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl TableData {
+    fn lookup<'a>(
+        &'a self,
+        column: usize,
+        value: &EncodedScalar,
+    ) -> impl Iterator<Item = &'a EvalRow> + use<'a> {
+        let index = self.index(column);
+        let matches = index.get(value).cloned().unwrap_or_default();
+        (0..matches.len()).map(move |i| &self.rows[matches[i]])
+    }
+
+    fn index(&self, column: usize) -> Arc<EqualityIndex> {
+        if let Some(index) = self.indexes.lock().unwrap().get(&column) {
+            return index.clone();
+        }
+
+        // Build from this immutable row version without serializing scans of
+        // other columns. Concurrent builders may share the first publication.
+        let mut index = EqualityIndex::new();
+        for (position, row) in self.rows.iter().enumerate() {
+            let field = &row.get::<EncodedRow>()[column];
+            if !field.is_null() {
+                Arc::make_mut(index.entry(field.clone()).or_default()).push(position);
+            }
+        }
+        self.indexes
+            .lock()
+            .unwrap()
+            .entry(column)
+            .or_insert_with(|| Arc::new(index))
+            .clone()
     }
 }

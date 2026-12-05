@@ -65,6 +65,15 @@ pub enum PrepareError {
     /// An update has no column assignments.
     #[error("an update requires at least one column assignment")]
     MissingAssignments,
+    /// A generated identity column must be the only primary key column.
+    #[error("a generated identity requires a single i64 primary key column")]
+    InvalidIdentityColumn,
+    /// An identity insert must map every non-identity column exactly once.
+    #[error("map every non-identity column exactly once")]
+    InvalidIdentityMapping,
+    /// An identity insert cannot replace an existing row.
+    #[error("a generated identity is only supported for inserts")]
+    IdentityUpsert,
     /// An upsert requires a declared primary key.
     #[error("an upsert requires a primary key")]
     MissingPrimaryKey,
@@ -101,6 +110,15 @@ pub enum RecordError {
 /// A failure while executing an operation.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ExecutionError {
+    /// Canceling submission aborted the transaction and released its locks.
+    #[error("transaction submission was canceled")]
+    Canceled,
+    /// Continuing to wait would cause a cycle between transactions.
+    #[error("transaction lock wait would cause a deadlock")]
+    Deadlock,
+    /// The table's identity sequence cannot allocate another value.
+    #[error("the identity sequence is exhausted")]
+    IdentityExhausted,
     /// A query supplying a mutation parameter produced zero or multiple rows.
     #[error("expected one row to supply the write parameter, got {actual}")]
     WriteSourceCardinality {
@@ -148,6 +166,9 @@ pub enum ExecutionError {
 /// Failure to submit a command buffer.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SubmitError {
+    /// Lock admission found an outdated attempt that could not be replayed.
+    #[error("the transaction was aborted: {0}")]
+    Serialization(AbortCause),
     /// The buffer was recorded on a different transaction.
     #[error("the command buffer belongs to a different transaction")]
     WrongTransaction,
@@ -159,6 +180,9 @@ pub enum SubmitError {
 /// Failure to open or advance a result stream.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ReadError {
+    /// Lock admission aborted the transaction during serializable validation.
+    #[error("the transaction was aborted: {0}")]
+    Serialization(AbortCause),
     /// The read ticket cannot be resolved in this transaction.
     #[error(transparent)]
     Ticket(#[from] TicketError),
@@ -168,7 +192,7 @@ pub enum ReadError {
 }
 
 /// The known cause of an uncommitted transaction.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum AbortCause {
     /// An operation failed.
     #[error(transparent)]

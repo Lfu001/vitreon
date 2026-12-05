@@ -237,11 +237,20 @@ impl Constraints {
         Ok(())
     }
 
-    pub(crate) fn validate_data(&self, data: &Data, changed: TypeId) -> Result<(), ExecutionError> {
+    pub(crate) fn validate_data(
+        &self,
+        data: &Data,
+        changed: TypeId,
+        deps: &mut HashSet<TypeId>,
+    ) -> Result<(), ExecutionError> {
         for constraint in &self.0 {
             if constraint.local.table == changed
                 || matches!(&constraint.kind, Kind::Foreign { target, .. } if target.table == changed)
             {
+                deps.insert(constraint.local.table);
+                if let Kind::Foreign { target, .. } = &constraint.kind {
+                    deps.insert(target.table);
+                }
                 (constraint.validate)(data)?;
             }
         }
