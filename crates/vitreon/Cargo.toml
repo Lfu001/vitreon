@@ -18,3 +18,4 @@ fault-injection = ["vitreon-storage/fault-injection"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = "0.4"
+toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }

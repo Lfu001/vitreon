@@ -29,6 +29,8 @@ mod files;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod format;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod local;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use reader::Integrity;
@@ -83,7 +85,6 @@ pub struct Snapshot {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug)]
 pub enum StorageError {
     Io {
         operation: &'static str,
@@ -113,16 +114,10 @@ impl Display for StorageError {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(out, "{operation} {}: {source}", path.display()),
-            Self::Corruption { path, detail } => {
-                write!(out, "corrupt storage at {}: {detail}", path.display())
-            }
-            Self::UnsupportedFormat { path } => {
-                write!(out, "unsupported storage format in {}", path.display())
-            }
+                operation, source, ..
+            } => write!(out, "{operation} failed ({:?})", source.kind()),
+            Self::Corruption { detail, .. } => write!(out, "corrupt storage: {detail}"),
+            Self::UnsupportedFormat { .. } => out.write_str("unsupported storage format"),
             Self::UnsupportedPlatform => {
                 out.write_str("persistent storage is unsupported on this platform")
             }
@@ -139,13 +134,18 @@ impl Display for StorageError {
     }
 }
 
-impl std::error::Error for StorageError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            _ => None,
-        }
+impl fmt::Debug for StorageError {
+    fn fmt(&self, output: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, output)
     }
+}
+
+impl std::error::Error for StorageError {}
+
+#[derive(Debug)]
+pub enum ForkError {
+    Seed(StorageError),
+    Destination(StorageError),
 }
 
 #[derive(Debug)]
@@ -269,6 +269,35 @@ impl Store {
         let requests = Requests::default();
         let current = Manifest::new(0, initial, catalog_len, &requests);
         files.stage_snapshot(&current, initial, &requests, &integrity, &mut |_| Ok(()))?;
+        Self::publish_initial(files, current, integrity)
+    }
+
+    /// Fork the active seed image into a new store with independent publication
+    /// and a replacement catalog. Existing page offsets in the prefix are kept.
+    pub fn fork_paged(
+        &self,
+        path: &Path,
+        prefix_len: u64,
+        catalog: &[u8],
+    ) -> Result<Self, ForkError> {
+        self.check_running().map_err(ForkError::Seed)?;
+        let mut seed = self.active_snapshot().map_err(ForkError::Seed)?;
+        let manifest = self
+            .files
+            .prepare_fork(&self.current, &mut seed, prefix_len, catalog)
+            .map_err(ForkError::Seed)?;
+        let files = Files::create(path).map_err(ForkError::Destination)?;
+        files
+            .stage_fork(&mut seed, &manifest, catalog)
+            .map_err(ForkError::Destination)?;
+        Self::publish_initial(files, manifest, Arc::default()).map_err(ForkError::Destination)
+    }
+
+    fn publish_initial(
+        files: Files,
+        current: Manifest,
+        integrity: Arc<Integrity>,
+    ) -> Result<Self, StorageError> {
         let publication = files.stage_manifest(&current, Entry::Current)?;
         files.stage_manifest(&current, Entry::Sealed)?;
         files.sync_directory()?;
@@ -376,6 +405,7 @@ impl Store {
         let sealed = files.read_publication(Entry::Sealed)?;
         let snapshot = files.snapshot(&current)?;
         let intent = files.intent()?;
+        files.check_inactive_files(&current)?;
         if let Some(intent) = &intent {
             let unpublished = current == sealed && current.immediately_precedes(intent);
             let published =

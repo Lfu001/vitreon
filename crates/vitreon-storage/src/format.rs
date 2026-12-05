@@ -36,6 +36,22 @@ impl Manifest {
         }
     }
 
+    pub fn forked(prefix_len: u64, mut hash: blake3::Hasher, catalog: &[u8]) -> Option<Self> {
+        hash.update(catalog);
+        let payload_len = prefix_len.checked_add(catalog.len() as u64)?;
+        let manifest = Self {
+            generation: 0,
+            payload_len,
+            payload_hash: hash.finalize(),
+            requests_hash: blake3::hash(&[]),
+            catalog_len: catalog.len() as u64,
+            catalog_hash: blake3::hash(catalog),
+            receipt_count: 0,
+        };
+        manifest.snapshot_len()?;
+        Some(manifest)
+    }
+
     pub fn encode(&self) -> [u8; MANIFEST_SIZE] {
         let mut bytes = [0; MANIFEST_SIZE];
         bytes[..8].copy_from_slice(MAGIC);

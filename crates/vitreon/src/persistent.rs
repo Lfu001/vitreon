@@ -14,8 +14,8 @@ pub(crate) use pages::{LookupPositions, RowIdentities, StoredRows};
 use pages::{ReceiptIndex, TablePages};
 
 use crate::{
-    BeginError, CommitError, Constraints, CreateError, EncodedScalar, ExecutionError, OpenError,
-    RequestStatusError, Schema, SchemaError, StorageError, Table,
+    BeginError, CommitError, Constraints, CreateError, EncodedScalar, ExecutionError, ForkError,
+    OpenError, RequestStatusError, Schema, SchemaError, StorageError, Table,
     database::{Data, Store, TableData},
     persistent_scalar::{self, ScalarType, Value},
 };
@@ -171,7 +171,7 @@ impl Layout {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Catalog {
     format: u32,
     database: [u8; 16],
@@ -309,12 +309,9 @@ impl Reservations {
     fn create(
         store: &vitreon_storage::Store,
         database: [u8; 16],
-        tables: usize,
+        floors: Vec<i64>,
     ) -> Result<Self, StorageError> {
-        let state = ReservationCatalog {
-            database,
-            floors: vec![0; tables],
-        };
+        let state = ReservationCatalog { database, floors };
         let payload = serde_json::to_vec(&state).expect("reservation metadata is serializable");
         let storage = store.create_reservations(&payload)?;
         Ok(Self { state, storage })
@@ -375,22 +372,74 @@ impl Persistent {
         path: &Path,
         constraints: Constraints,
     ) -> Result<(Self, Data), CreateError> {
-        let layout = Layout::new::<S>(&constraints)?;
-        let database = random_id()?;
         let data = Data::new(constraints);
-        let (bytes, catalog_len) = Catalog::encode(database, &layout, &data, &HashMap::new(), &[])
+        let layout = Layout::new::<S>(&data.constraints)?;
+        let database = random_id()?;
+        let sequences = HashMap::new();
+        let (bytes, catalog_len) = Catalog::encode(database, &layout, &data, &sequences, &[])
             .expect("an empty database has no unloaded rows");
-        let mut storage =
-            vitreon_storage::Store::create_paged(path, &bytes, catalog_len).map_err(|error| {
-                if matches!(&error, vitreon_storage::StorageError::Io { source, .. }
-                if source.kind() == io::ErrorKind::AlreadyExists)
-                {
-                    CreateError::AlreadyExists
-                } else {
-                    CreateError::Storage(error.into())
-                }
-            })?;
-        let reservations = Reservations::create(&storage, database, layout.tables.len())?;
+        let storage = vitreon_storage::Store::create_paged(path, &bytes, catalog_len)
+            .map_err(create_error)?;
+        Self::finish_create(storage, database, layout, data, &sequences)
+    }
+
+    pub(crate) fn fork_to<S: Schema>(
+        &mut self,
+        seed_path: &Path,
+        path: &Path,
+        data: Data,
+        sequences: &Sequences,
+    ) -> Result<(Self, Data), ForkError> {
+        let (bytes, reader) = self
+            .storage
+            .read_catalog()
+            .map_err(StorageError::from)
+            .map_err(ExecutionError::from)?;
+        let mut catalog = Catalog::open(&bytes, &self.layout, &reader, seed_path)?;
+        let prefix_len = catalog
+            .tables
+            .iter()
+            .try_fold(0, |end, table| Some(end.max(table.pages.end()?)))
+            .ok_or_else(|| StorageError::from(reader.corruption("fork table pages overflow")))
+            .map_err(ExecutionError::from)?;
+        let database = random_id().map_err(CreateError::from)?;
+        catalog.database = database;
+        catalog.receipts = ReceiptIndex::default();
+        let bytes = serde_json::to_vec(&catalog).expect("catalog values are serializable");
+        let data = Data {
+            constraints: data.constraints,
+            tables: HashMap::new(),
+        };
+        let layout = Layout::new::<S>(&data.constraints).map_err(CreateError::from)?;
+        let storage =
+            self.storage
+                .fork_paged(path, prefix_len, &bytes)
+                .map_err(|error| match error {
+                    vitreon_storage::ForkError::Seed(error) => {
+                        ForkError::ReadSeed(ExecutionError::from(StorageError::from(error)))
+                    }
+                    vitreon_storage::ForkError::Destination(error) => {
+                        ForkError::Destination(create_error(error))
+                    }
+                })?;
+        Ok(Self::finish_create(
+            storage, database, layout, data, sequences,
+        )?)
+    }
+
+    fn finish_create(
+        mut storage: vitreon_storage::Store,
+        database: [u8; 16],
+        layout: Layout,
+        data: Data,
+        sequences: &Sequences,
+    ) -> Result<(Self, Data), CreateError> {
+        let floors = layout
+            .tables
+            .iter()
+            .map(|table| sequences.get(&table.id).copied().unwrap_or_default())
+            .collect();
+        let reservations = Reservations::create(&storage, database, floors)?;
         let (bytes, reader) = storage.read_catalog().map_err(StorageError::from)?;
         let catalog: Catalog =
             serde_json::from_slice(&bytes).expect("fresh catalog was encoded by this library");
@@ -641,10 +690,23 @@ fn random_id() -> Result<[u8; 16], StorageError> {
     Err(StorageError::UnsupportedPlatform)
 }
 
+fn create_error(error: vitreon_storage::StorageError) -> CreateError {
+    if matches!(&error, vitreon_storage::StorageError::Io { source, .. }
+        if source.kind() == io::ErrorKind::AlreadyExists)
+    {
+        CreateError::AlreadyExists
+    } else {
+        CreateError::Storage(error.into())
+    }
+}
+
 impl From<vitreon_storage::StorageError> for StorageError {
     fn from(error: vitreon_storage::StorageError) -> Self {
         use vitreon_storage::StorageError as Lower;
         match error {
+            Lower::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported => {
+                Self::UnsupportedFilesystem
+            }
             Lower::Io {
                 operation,
                 path,
@@ -652,7 +714,7 @@ impl From<vitreon_storage::StorageError> for StorageError {
             } if source.kind() == io::ErrorKind::PermissionDenied => Self::PermissionDenied {
                 operation,
                 path,
-                detail: source.to_string(),
+                detail: format!("{:?}", source.kind()),
             },
             Lower::Io {
                 operation,
@@ -662,7 +724,7 @@ impl From<vitreon_storage::StorageError> for StorageError {
                 operation,
                 path,
                 kind: source.kind(),
-                detail: source.to_string(),
+                detail: format!("{:?}", source.kind()),
             },
             Lower::Corruption { path, detail } => Self::Corruption { path, detail },
             Lower::UnsupportedFormat { path } => Self::UnsupportedFormat(path),
@@ -679,12 +741,13 @@ impl From<vitreon_storage::StorageError> for StorageError {
 
 impl From<vitreon_storage::StorageError> for OpenError {
     fn from(error: vitreon_storage::StorageError) -> Self {
-        if matches!(&error, vitreon_storage::StorageError::Io { source, .. }
-            if source.kind() == io::ErrorKind::NotFound)
-        {
-            Self::NotFound
-        } else {
-            Self::Storage(error.into())
+        match error {
+            vitreon_storage::StorageError::Io { ref source, .. }
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                Self::NotFound
+            }
+            error => Self::Storage(error.into()),
         }
     }
 }

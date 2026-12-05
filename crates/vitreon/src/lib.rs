@@ -94,10 +94,11 @@ mod scalar;
 mod schema;
 mod stream;
 pub mod table;
+mod target;
 mod transaction;
 
 pub use constraint::{Constraints, Key};
-pub use database::{Database, Target};
+pub use database::Database;
 pub use errors::*;
 pub use expression::{Column, ComparisonOperand, Expr, IntoExpr, Nulls, Order, Param};
 pub use group::{Group, GroupKey, Grouped};
@@ -120,6 +121,7 @@ pub use row::{EncodedParams, EncodedRow, EncodedScalar, EvalRow};
 pub use scalar::{Date, Decimal, F64, Predicate, Scalar, ScalarValue, Timestamp, Uuid};
 pub use schema::{__table_id, ParamLayout, Params, Schema, Table};
 pub use stream::StreamOptions;
+pub use target::{ProjectDatabase, Target};
 pub use transaction::{
     BatchedReadTicket, BatchedRows, CommandBuffer, CommandEncoder, Committed, ReadTicket,
     RetryPolicy, Rows, Transaction, WriteTicket,

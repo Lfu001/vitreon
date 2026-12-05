@@ -4,52 +4,20 @@ use std::{
     collections::{HashMap, HashSet},
     future::poll_fn,
     marker::PhantomData,
-    path::PathBuf,
     sync::{Arc, Mutex},
     task::{Poll, Waker},
 };
 
 use crate::{
     BeginError, Column, CommitError, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared, RequestId,
-    RequestStatus, RequestStatusError, RetryPolicy, ScalarValue, Schema, StorageError, Table,
-    Transaction,
+    ExecutionError, ForkError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared,
+    RequestId, RequestStatus, RequestStatusError, RetryPolicy, ScalarValue, Schema, StorageError,
+    Table, Target, Transaction,
     concurrency::{Locks, Owner, RowId},
     persistent::{LookupPositions, Persistent, RequestLease, RowIdentities, StoredRows},
     schema::Invariant,
+    target::Location,
 };
-
-/// The location and lifetime of an embedded database.
-#[derive(Clone)]
-pub struct Target(Location);
-
-#[derive(Clone)]
-enum Location {
-    Temporary(Arc<Mutex<Option<Arc<Store>>>>),
-    Path(PathBuf),
-}
-
-impl Target {
-    /// Create a fresh, independent target for a temporary database.
-    ///
-    /// The target and its clones refer to the same database once created. The
-    /// data lives in this process while a target or database handle owns it.
-    pub fn temporary() -> Self {
-        Self(Location::Temporary(Arc::new(Mutex::new(None))))
-    }
-
-    /// Use a persistent database directory at an explicit path.
-    ///
-    /// Creation requires an existing, durable parent directory and refuses an
-    /// existing target. Use a private directory on a supported local filesystem.
-    /// The filesystem must provide atomic replacement and effective persistence
-    /// barriers through to the storage device. The path alone cannot establish
-    /// that those operating conditions hold. Persistence is implemented on
-    /// macOS and Linux.
-    pub fn path(path: impl Into<PathBuf>) -> Self {
-        Self(Location::Path(path.into()))
-    }
-}
 
 /// A database handle whose table set is defined by `S`.
 ///
@@ -112,8 +80,9 @@ impl<S: Schema> Database<S> {
                 *slot = Some(store.clone());
                 store
             }
-            Location::Path(path) => {
-                let (persistent, data) = Persistent::create::<S>(path, S::__constraints())?;
+            location => {
+                let path = location.persistent_path(true)?;
+                let (persistent, data) = Persistent::create::<S>(&path, S::__constraints())?;
                 Arc::new(Store::new::<S>(data, Some(persistent), HashMap::new()))
             }
         };
@@ -139,12 +108,47 @@ impl<S: Schema> Database<S> {
                 }
                 store
             }
-            Location::Path(path) => {
-                let (persistent, data, sequences) = Persistent::open::<S>(path, read_only)?;
+            location => {
+                let path = location.persistent_path(false)?;
+                let (persistent, data, sequences) = Persistent::open::<S>(&path, read_only)?;
                 Arc::new(Store::new::<S>(data, Some(persistent), sequences))
             }
         };
         Ok(Self::new(store, read_only))
+    }
+
+    /// Copy a closed persistent seed to a fresh, independent target.
+    ///
+    /// The seed is opened exclusively and read-only. Its committed rows and
+    /// identity reservation floors are copied. The destination starts with
+    /// its own ownership and request history. A temporary destination uses
+    /// the same engine and remains available for the lifetime of its handles.
+    /// Persistent forks use a filesystem clone when available and copy the
+    /// authenticated table pages otherwise.
+    pub async fn fork(seed: &Target, destination: &Target) -> Result<Self, ForkError> {
+        if matches!(seed.0, Location::Temporary(_)) {
+            return Err(ForkError::TemporarySeed);
+        }
+        let seed_path = seed.0.persistent_path(false).map_err(OpenError::from)?;
+        let (mut seed, data, sequences) = Persistent::open::<S>(&seed_path, true)?;
+        let store = match &destination.0 {
+            Location::Temporary(slot) => {
+                let data = data.materialized()?;
+                let mut slot = slot.lock().unwrap();
+                if slot.is_some() {
+                    return Err(CreateError::AlreadyExists.into());
+                }
+                let store = Arc::new(Store::new::<S>(data, None, sequences));
+                *slot = Some(store.clone());
+                store
+            }
+            location => {
+                let path = location.persistent_path(true).map_err(CreateError::from)?;
+                let (persistent, data) = seed.fork_to::<S>(&seed_path, &path, data, &sequences)?;
+                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
+            }
+        };
+        Ok(Self::new(store, false))
     }
 
     fn new(store: Arc<Store>, read_only: bool) -> Self {
@@ -512,6 +516,23 @@ impl Data {
             constraints: Arc::new(constraints),
             tables: HashMap::new(),
         }
+    }
+
+    fn materialized(&self) -> Result<Self, ExecutionError> {
+        let mut tables = HashMap::with_capacity(self.tables.len());
+        for (&id, table) in &self.tables {
+            tables.insert(
+                id,
+                Arc::new(TableData {
+                    rows: TableRows::Loaded(table.rows()?.into_owned()),
+                    ..TableData::default()
+                }),
+            );
+        }
+        Ok(Self {
+            constraints: self.constraints.clone(),
+            tables,
+        })
     }
 
     pub(crate) fn validate(

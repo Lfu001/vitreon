@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::{AccessMode, CommitError, Publication, RequestId, Snapshot, StorageError};
+use crate::{AccessMode, CommitError, ForkError, Publication, RequestId, Snapshot, StorageError};
 
 #[derive(Debug)]
 pub enum Store {}
@@ -25,6 +25,10 @@ impl SnapshotReader {
 impl Store {
     pub fn create_paged(_: impl AsRef<Path>, _: &[u8], _: usize) -> Result<Self, StorageError> {
         Err(StorageError::UnsupportedPlatform)
+    }
+
+    pub fn fork_paged(&self, _: &Path, _: u64, _: &[u8]) -> Result<Self, ForkError> {
+        match *self {}
     }
 
     pub fn create_reservations(&self, _: &[u8]) -> Result<Self, StorageError> {

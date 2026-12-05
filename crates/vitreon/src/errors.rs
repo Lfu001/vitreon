@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf};
+use std::{fmt, io, path::PathBuf};
 
 use thiserror::Error;
 
@@ -11,6 +11,9 @@ pub enum CreateError {
     /// The schema contains an invalid constraint declaration.
     #[error(transparent)]
     InvalidSchema(#[from] SchemaError),
+    /// The target could not be resolved.
+    #[error(transparent)]
+    Target(#[from] TargetError),
     /// The persistent store could not be created.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -59,6 +62,9 @@ pub enum OpenError {
     /// The target does not contain a database.
     #[error("no database exists at this target")]
     NotFound,
+    /// The target could not be resolved.
+    #[error(transparent)]
+    Target(TargetError),
     /// The database has a different schema.
     #[error("the database schema does not match the requested schema")]
     SchemaMismatch,
@@ -70,15 +76,85 @@ pub enum OpenError {
     Storage(#[from] StorageError),
 }
 
+impl From<TargetError> for OpenError {
+    fn from(error: TargetError) -> Self {
+        match error {
+            TargetError::DatabaseNotFound => Self::NotFound,
+            error => Self::Target(error),
+        }
+    }
+}
+
+/// Failure resolving a persistent database location.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TargetError {
+    /// A name or project ID does not use the supported portable spelling.
+    #[error(
+        "use 1 to 64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit"
+    )]
+    InvalidName,
+    /// No ancestor contains a project marker.
+    #[error("no vitreon.toml project marker was found")]
+    ProjectNotFound,
+    /// The marker is invalid or its project ID has changed.
+    #[error("vitreon.toml must contain the expected top-level project_id")]
+    InvalidProject,
+    /// The local checkout identifier is invalid.
+    #[error("the project instance locator is invalid")]
+    InvalidLocator,
+    /// The OS user data directory could not be determined.
+    #[error("the OS user data directory is unavailable")]
+    DataDirectoryUnavailable,
+    /// The target has no existing managed database.
+    #[error("no database exists at this target")]
+    DatabaseNotFound,
+    /// A filesystem operation failed during target resolution.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+impl TargetError {
+    pub(crate) fn filesystem(operation: &'static str, source: io::Error) -> Self {
+        StorageError::from(vitreon_storage::StorageError::Io {
+            operation,
+            path: PathBuf::new(),
+            source,
+        })
+        .into()
+    }
+}
+
+/// Failure to fork a closed persistent database.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ForkError {
+    /// A seed must be a closed persistent database.
+    #[error("the seed database must be persistent")]
+    TemporarySeed,
+    /// The closed seed could not be opened and validated.
+    #[error("could not open seed database: {0}")]
+    Seed(#[from] OpenError),
+    /// The seed's stored rows could not be fully read.
+    #[error("could not copy seed data: {0}")]
+    ReadSeed(#[from] ExecutionError),
+    /// The independent destination could not be created.
+    #[error("could not create fork destination: {0}")]
+    Destination(#[from] CreateError),
+}
+
 /// Failure at the persistent storage boundary.
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
+///
+/// The standard error formats omit absolute paths and low-level error text.
+/// Match on the fields explicitly when a trusted caller needs them.
+#[derive(Clone, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageError {
     /// Another handle or process owns the store.
-    #[error("the database is in use")]
+    #[error("the database is in use. Close its current owner before reopening")]
     InUse,
     /// The caller does not have the filesystem permissions for this operation.
-    #[error("{operation} at {path:?} was denied: {detail}")]
+    #[error("{operation} was denied")]
     PermissionDenied {
         /// The failed operation.
         operation: &'static str,
@@ -88,7 +164,7 @@ pub enum StorageError {
         detail: String,
     },
     /// A file operation or persistence barrier failed.
-    #[error("{operation} at {path:?} failed: {detail}")]
+    #[error("{operation} failed ({kind:?})")]
     Io {
         /// The failed operation.
         operation: &'static str,
@@ -100,7 +176,7 @@ pub enum StorageError {
         detail: String,
     },
     /// The published database evidence did not validate.
-    #[error("corrupt database at {path:?}: {detail}")]
+    #[error("corrupt database: {detail}")]
     Corruption {
         /// The location of the inconsistent evidence.
         path: PathBuf,
@@ -114,11 +190,14 @@ pub enum StorageError {
     #[error("the database stopped after a storage failure")]
     Stopped,
     /// The persistent representation cannot be read by this library version.
-    #[error("unsupported persistent database format at {0:?}")]
+    #[error("unsupported persistent database format")]
     UnsupportedFormat(PathBuf),
     /// Persistent storage is unavailable on this operating system.
     #[error("persistent storage is unsupported on this platform")]
     UnsupportedPlatform,
+    /// The database requires a supported local filesystem.
+    #[error("the database filesystem is unsupported")]
+    UnsupportedFilesystem,
     /// The filesystem store does not allow writes through this handle.
     #[error("the database is read-only")]
     ReadOnly,
@@ -134,8 +213,14 @@ pub enum StorageError {
         actual: u64,
     },
     /// The system could not allocate a persistent identifier.
-    #[error("could not generate a persistent identifier: {0}")]
+    #[error("could not generate a persistent identifier")]
     Identity(String),
+}
+
+impl fmt::Debug for StorageError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, output)
+    }
 }
 
 /// Failure to query a persistent commit request.

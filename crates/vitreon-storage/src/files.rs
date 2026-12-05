@@ -1,9 +1,10 @@
 use std::ffi::{CStr, CString};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -11,6 +12,10 @@ use std::sync::{
 };
 
 use crate::format::{MANIFEST_SIZE, Manifest, ManifestError, Requests};
+use crate::local::{
+    self, Directory, check_local, check_private, mkdir_at, name_cstring, open_at, reject_symlink,
+    retry_unix, unix_result,
+};
 use crate::{FaultPoint, Observer, StorageError, reader::Integrity};
 
 #[derive(Clone, Copy)]
@@ -73,13 +78,50 @@ impl Files {
                 io::ErrorKind::InvalidInput.into(),
             )
         })?;
-        let name = CString::new(name.as_bytes()).map_err(|source| {
+        let name = name_cstring(name).map_err(|source| {
             io_error("encode store directory name", path.clone(), source.into())
         })?;
-        let parent = open_directory(parent_path)
+        let parent = Directory::open(parent_path)
+            .map(Directory::into_file)
             .map_err(|source| io_error("open parent directory", parent_path.into(), source))?;
 
-        Self::create_at(path, &name, parent)
+        // Lock a private directory before introducing its final name. Openers
+        // see either no directory or the creator holding its lease.
+        let mut unique = [0; 16];
+        getrandom::fill(&mut unique).map_err(|error| {
+            io_error(
+                "name new store staging directory",
+                path.clone(),
+                io::Error::other(error.to_string()),
+            )
+        })?;
+        let stage = CString::new(format!(
+            ".vitreon-create-{:032x}",
+            u128::from_be_bytes(unique)
+        ))
+        .expect("the staging name is ASCII");
+        mkdir_at(&parent, &stage)
+            .map_err(|source| io_error("stage store directory", path.clone(), source))?;
+        let created = (|| {
+            let directory = open_at(&parent, &stage, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+                .map_err(|source| io_error("open staged store directory", path.clone(), source))?;
+            let fd = parent.as_raw_fd();
+            let parent = parent.try_clone().map_err(|source| {
+                io_error("retain store parent directory", path.clone(), source)
+            })?;
+            let store = Self::lock(path.clone(), directory, Some(parent))?;
+            // SAFETY: both names are valid and relative to the same live descriptor.
+            let result = unsafe { rename_new(fd, &stage, &name) };
+            unix_result(result)
+                .map_err(|source| io_error("publish store directory", path, source))?;
+            Ok(store)
+        })();
+        if created.is_err() {
+            // SAFETY: the staging name was created in this live directory.
+            let _ =
+                unsafe { libc::unlinkat(parent.as_raw_fd(), stage.as_ptr(), libc::AT_REMOVEDIR) };
+        }
+        created
     }
 
     pub fn create_reservations(&self) -> Result<Self, StorageError> {
@@ -99,6 +141,7 @@ impl Files {
             libc::O_RDONLY | libc::O_DIRECTORY,
             0,
         )
+        .map_err(reject_symlink)
         .map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 self.corruption(entry, "identity reservation store is missing")
@@ -110,8 +153,7 @@ impl Files {
     }
 
     fn create_at(path: PathBuf, name: &CStr, parent: File) -> Result<Self, StorageError> {
-        // SAFETY: the descriptor and directory name remain valid for the call.
-        retry_unix(|| unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })
+        mkdir_at(&parent, name)
             .map_err(|source| io_error("create store directory", path.clone(), source))?;
         let directory = open_at(&parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
             .map_err(|source| io_error("open store directory", path.clone(), source))?;
@@ -120,12 +162,26 @@ impl Files {
 
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let path = absolute(path)?;
-        let directory = open_directory(&path)
+        let parent = path.parent().ok_or_else(|| {
+            io_error(
+                "resolve store parent",
+                path.clone(),
+                io::ErrorKind::InvalidInput.into(),
+            )
+        })?;
+        let name = path.file_name().expect("non-root absolute path has a name");
+        let directory = Directory::open(parent)
+            .and_then(|parent| parent.child(name, true))
+            .map(Directory::into_file)
             .map_err(|source| io_error("open store directory", path.clone(), source))?;
         Self::lock(path, directory, None)
     }
 
     fn lock(path: PathBuf, directory: File, parent: Option<File>) -> Result<Self, StorageError> {
+        check_private(&directory, true)
+            .map_err(|source| io_error("validate private store directory", path.clone(), source))?;
+        check_local(&directory)
+            .map_err(|source| io_error("validate store filesystem", path.clone(), source))?;
         // SAFETY: directory owns the descriptor for the duration of flock.
         let result = retry_unix(|| unsafe {
             libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
@@ -142,6 +198,18 @@ impl Files {
             parent,
             bytes_read: Arc::default(),
         })
+    }
+
+    pub fn check_inactive_files(&self, active: &Manifest) -> Result<(), StorageError> {
+        let other = Entry::Snapshot(1 - active.slot());
+        for entry in [other, Entry::StagedManifest, Entry::StagedSnapshot] {
+            match self.open_file(entry) {
+                Ok(_) => {}
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(self.io("validate private evidence", entry, source)),
+            }
+        }
+        Ok(())
     }
 
     pub fn read_publication(&self, entry: Entry) -> Result<Manifest, StorageError> {
@@ -260,8 +328,21 @@ impl Files {
         file: &mut File,
     ) -> Result<Requests, StorageError> {
         let entry = Entry::Snapshot(manifest.slot());
-        let mut remaining = manifest.payload_len;
         let mut hash = blake3::Hasher::new();
+        self.hash_extent(entry, file, &mut hash, manifest.payload_len)?;
+        if hash.finalize() != manifest.payload_hash {
+            return Err(self.corruption(entry, "snapshot payload digest mismatch"));
+        }
+        self.read_requests(manifest, file)
+    }
+
+    fn hash_extent(
+        &self,
+        entry: Entry,
+        file: &mut File,
+        hash: &mut blake3::Hasher,
+        mut remaining: u64,
+    ) -> Result<(), StorageError> {
         let mut buffer = [0; 16 * 1024];
         while remaining > 0 {
             let len = remaining.min(buffer.len() as u64) as usize;
@@ -270,10 +351,116 @@ impl Files {
             hash.update(chunk);
             remaining -= len as u64;
         }
-        if hash.finalize() != manifest.payload_hash {
+        Ok(())
+    }
+
+    pub fn prepare_fork(
+        &self,
+        seed: &Manifest,
+        file: &mut File,
+        prefix_len: u64,
+        catalog: &[u8],
+    ) -> Result<Manifest, StorageError> {
+        let entry = Entry::Snapshot(seed.slot());
+        if prefix_len > seed.payload_len - seed.catalog_len {
+            return Err(self.corruption(entry, "fork table pages exceed the snapshot body"));
+        }
+        let mut prefix = blake3::Hasher::new();
+        self.hash_extent(entry, file, &mut prefix, prefix_len)?;
+        let mut original = prefix.clone();
+        self.hash_extent(entry, file, &mut original, seed.payload_len - prefix_len)?;
+        if original.finalize() != seed.payload_hash {
             return Err(self.corruption(entry, "snapshot payload digest mismatch"));
         }
-        self.read_requests(manifest, file)
+        let mut receipts = blake3::Hasher::new();
+        self.hash_extent(entry, file, &mut receipts, seed.requests_len())?;
+        if receipts.finalize() != seed.requests_hash {
+            return Err(self.corruption(entry, "request receipt digest mismatch"));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| self.io("rewind seed snapshot", entry, source))?;
+        Manifest::forked(prefix_len, prefix, catalog)
+            .ok_or_else(|| self.corruption(entry, "fork snapshot extent overflows"))
+    }
+
+    pub fn stage_fork(
+        &self,
+        source: &mut File,
+        manifest: &Manifest,
+        catalog: &[u8],
+    ) -> Result<(), StorageError> {
+        let stage = Entry::StagedSnapshot;
+        let mut file = self.copy_fork_stage(source, manifest.payload_len - manifest.catalog_len)?;
+        file.seek(SeekFrom::Start(manifest.payload_len - manifest.catalog_len))
+            .and_then(|_| file.write_all(catalog))
+            .and_then(|_| file.write_all(&manifest.encode()))
+            .and_then(|_| file.set_len(manifest.payload_len + MANIFEST_SIZE as u64))
+            .map_err(|source| self.io("write fork catalog and footer", stage, source))?;
+        self.sync_file(&file, stage)?;
+        self.rename(stage, Entry::Snapshot(manifest.slot()))
+    }
+
+    fn copy_fork_stage(&self, source: &mut File, prefix_len: u64) -> Result<File, StorageError> {
+        let stage = Entry::StagedSnapshot;
+        let flags = libc::O_WRONLY | libc::O_NONBLOCK;
+        let open = |flags| {
+            open_at(&self.directory, stage.name(), flags, 0o600)
+                .and_then(|file| {
+                    check_private(&file, false)?;
+                    Ok(file)
+                })
+                .map_err(|source| self.io("open fork staging file", stage, source))
+        };
+        let require_fallback = |result: io::Result<()>| match result {
+            Ok(()) => Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+                ) || matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(self.io("clone seed snapshot", stage, error)),
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: the descriptors and name remain valid for the call.
+            let result = unsafe {
+                libc::fclonefileat(
+                    source.as_raw_fd(),
+                    self.directory.as_raw_fd(),
+                    stage.name().as_ptr(),
+                    0,
+                )
+            };
+            if !require_fallback(unix_result(result))? {
+                // clonefile inherits the seed mode. The independent copy
+                // needs owner write access even for a read-only seed file.
+                let cloned = open(libc::O_RDONLY | libc::O_NONBLOCK)?;
+                cloned
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|source| self.io("set fork staging permissions", stage, source))?;
+                return open(flags);
+            }
+        }
+
+        let mut output = open(flags | libc::O_CREAT | libc::O_EXCL)?;
+        #[cfg(target_os = "linux")]
+        if !require_fallback(rustix::fs::ioctl_ficlone(&output, &*source).map_err(io::Error::from))?
+        {
+            return Ok(output);
+        }
+        let copied = io::copy(&mut source.take(prefix_len), &mut output)
+            .map_err(|source| self.io("copy seed snapshot", stage, source))?;
+        if copied != prefix_len {
+            return Err(self.corruption(stage, "seed snapshot ended during copy"));
+        }
+        Ok(output)
     }
 
     pub fn stage_snapshot(
@@ -386,6 +573,14 @@ impl Files {
             libc::O_RDONLY | libc::O_NONBLOCK,
             0,
         )
+        .map_err(reject_symlink)
+        .and_then(|file| {
+            if file.metadata()?.nlink() != 1 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            check_private(&file, false)?;
+            Ok(file)
+        })
     }
 
     fn read_manifest(&self, entry: Entry, mut file: File) -> Result<Manifest, StorageError> {
@@ -464,6 +659,10 @@ impl Files {
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )
+        .and_then(|file| {
+            check_private(&file, false)?;
+            Ok(file)
+        })
         .map_err(|source| self.io("create staging file", entry, source))
     }
 
@@ -507,45 +706,30 @@ impl Files {
     }
 }
 
+unsafe fn rename_new(directory: libc::c_int, from: &CStr, to: &CStr) -> libc::c_int {
+    // SAFETY: the caller owns the directory and provides valid names relative to it.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        return libc::renameatx_np(
+            directory,
+            from.as_ptr(),
+            directory,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        );
+        #[cfg(target_os = "linux")]
+        return libc::renameat2(
+            directory,
+            from.as_ptr(),
+            directory,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        );
+    }
+}
+
 fn absolute(path: &Path) -> Result<PathBuf, StorageError> {
-    std::path::absolute(path).map_err(|source| io_error("resolve store path", path.into(), source))
-}
-
-fn open_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-}
-
-fn open_at(
-    directory: &File,
-    name: &CStr,
-    flags: libc::c_int,
-    mode: libc::c_uint,
-) -> io::Result<File> {
-    // SAFETY: the descriptor and entry name remain valid for the call.
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode,
-        )
-    };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor and ownership passes to File.
-    Ok(unsafe { File::from_raw_fd(descriptor) })
-}
-
-fn unix_result(result: libc::c_int) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    local::absolute(path).map_err(|source| io_error("resolve store path", path.into(), source))
 }
 
 fn io_error(operation: &'static str, path: PathBuf, source: io::Error) -> StorageError {
@@ -559,16 +743,4 @@ fn io_error(operation: &'static str, path: PathBuf, source: io::Error) -> Storag
 fn sync_directory(directory: &File) -> io::Result<()> {
     // SAFETY: directory owns a live directory descriptor.
     retry_unix(|| unsafe { libc::fsync(directory.as_raw_fd()) })
-}
-
-fn retry_unix(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
-    loop {
-        if call() == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }

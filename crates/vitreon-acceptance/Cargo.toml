@@ -36,3 +36,7 @@ path = "tests/result_streams.rs"
 [[test]]
 name = "durability"
 path = "tests/durability.rs"
+
+[[test]]
+name = "placement"
+path = "tests/placement.rs"

@@ -106,7 +106,7 @@ fn find<K: Ord + DeserializeOwned, V: DeserializeOwned>(
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub(super) struct ReceiptIndex(Option<Page>);
 
 impl ReceiptIndex {
@@ -158,6 +158,15 @@ pub(super) struct TablePages {
 impl TablePages {
     pub(super) fn matches_columns(&self, count: usize) -> bool {
         self.indexes.len() == count && self.rows.is_some() == (self.count != 0)
+    }
+
+    pub(super) fn end(&self) -> Option<u64> {
+        self.rows
+            .iter()
+            .chain(self.indexes.iter().flatten())
+            .try_fold(0, |end, page| {
+                Some(end.max(page.offset.checked_add(page.len)?))
+            })
     }
 
     pub(super) fn write(bytes: &mut Vec<u8>, rows: &[EvalRow], columns: usize) -> Self {
