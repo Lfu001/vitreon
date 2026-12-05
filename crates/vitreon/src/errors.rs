@@ -88,6 +88,14 @@ pub enum BindError {
     MissingEncoding,
 }
 
+/// A batch input contained more rows than its configured limit.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("the batch exceeded its row limit ({limit})")]
+pub struct BatchLimitError {
+    /// The maximum number of input rows allowed in one batch.
+    pub limit: usize,
+}
+
 /// Failure to begin a transaction.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -161,6 +169,49 @@ pub enum ExecutionError {
     /// A checked cast cannot exactly represent its input.
     #[error("invalid numeric conversion")]
     InvalidConversion,
+}
+
+/// A terminal execution failure specific to a batched result stream.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum StreamError {
+    /// The stream was canceled or abandoned before normal completion.
+    #[error("the batched read was canceled")]
+    Canceled,
+    /// The read exceeded its configured work limit.
+    #[error("the read exceeded its work limit ({limit})")]
+    BudgetExceeded {
+        /// The maximum input row visits and join pair comparisons.
+        limit: usize,
+    },
+    /// An expression or other operation failed during evaluation.
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
+}
+
+impl StreamError {
+    pub(crate) fn into_execution_error(self) -> ExecutionError {
+        match self {
+            Self::Execution(error) => error,
+            Self::Canceled | Self::BudgetExceeded { .. } => ExecutionError::Canceled,
+        }
+    }
+}
+
+/// Failure when submitting, opening, or committing a batched read.
+#[derive(Debug, Error)]
+pub enum BatchedError {
+    /// A batched read exhausted its work budget or was canceled.
+    #[error(transparent)]
+    Stream(#[from] StreamError),
+    /// Submission failed for a reason shared with eager commands.
+    #[error(transparent)]
+    Submit(#[from] SubmitError),
+    /// A ticket or transaction error prevented readback.
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    /// The transaction failed to commit.
+    #[error(transparent)]
+    Commit(#[from] CommitError),
 }
 
 /// Failure to submit a command buffer.

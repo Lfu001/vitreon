@@ -5,10 +5,10 @@ use std::{
 };
 
 use crate::{
-    BindError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, Expr,
-    IntoExpr, Operation, Param, ParamLayout, Params, Predicate, PrepareError, ScalarValue, Table,
-    WriteOperation, concurrency::RowId, database::Data, expression::matches, operation::sealed,
-    schema::Invariant, transaction::IdentitySlot,
+    BatchLimitError, BindError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow,
+    ExecutionError, Expr, IntoExpr, Operation, Param, ParamLayout, Params, Predicate, PrepareError,
+    ScalarValue, Table, WriteOperation, concurrency::RowId, database::Data, expression::matches,
+    operation::sealed, schema::Invariant, transaction::IdentitySlot,
 };
 
 /// An insert or primary-key upsert awaiting its typed input mapping.
@@ -80,6 +80,26 @@ impl<T: Table> Batch<T> {
     /// Use these rows as a single mutation's typed input.
     pub fn new(rows: Vec<T>) -> Self {
         Self(rows)
+    }
+
+    /// Collect at most `limit` rows for one atomic insert or upsert.
+    ///
+    /// If there is another row after the limit, return an error without
+    /// producing a partial batch. The iterator is advanced at most one item
+    /// past the limit. Each row's scalar payload size is independent of the
+    /// row count.
+    pub fn try_from_iter(
+        rows: impl IntoIterator<Item = T>,
+        limit: usize,
+    ) -> Result<Self, BatchLimitError> {
+        let mut collected = Vec::new();
+        for row in rows {
+            if collected.len() == limit {
+                return Err(BatchLimitError { limit });
+            }
+            collected.push(row);
+        }
+        Ok(Self(collected))
     }
 
     /// The parameter layout to use with a batch mutation.

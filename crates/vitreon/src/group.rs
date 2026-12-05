@@ -167,26 +167,37 @@ impl<T: 'static> Query<T> {
                 validate.validate(params)?;
                 validate_key.__validate(params)
             },
-            move |data, params, output| {
-                let mut indices = HashMap::new();
-                let mut groups = Vec::<(_, Vec<EvalRow>)>::new();
-                input.scan(data, params, &mut |row| {
-                    let key = key.__project(row, params)?;
-                    let index = *indices.entry(key.clone()).or_insert_with(|| {
-                        groups.push((key, Vec::new()));
-                        groups.len() - 1
-                    });
-                    groups[index].1.push(row.clone());
-                    Ok(())
-                })?;
-                for (key, rows) in groups {
-                    output(&EvalRow::group(Group::<T, P::Row> {
-                        key,
-                        rows: Arc::new(rows),
-                        input: PhantomData,
-                    }))?;
-                }
-                Ok(())
+            move || {
+                let mut input = input.cursor();
+                let key = key.clone();
+                let mut groups = None;
+                Box::new(move |data, params, work| {
+                    if groups.is_none() {
+                        let mut indices = HashMap::new();
+                        let mut collected = Vec::<(_, Vec<EvalRow>)>::new();
+                        while let Some(row) = input(data, params, work)? {
+                            let key = key.__project(&row, params)?;
+                            let index = *indices.entry(key.clone()).or_insert_with(|| {
+                                collected.push((key, Vec::new()));
+                                collected.len() - 1
+                            });
+                            collected[index].1.push(row);
+                        }
+                        groups = Some(collected.into_iter());
+                    }
+
+                    Ok(groups
+                        .as_mut()
+                        .expect("groups built")
+                        .next()
+                        .map(|(key, rows)| {
+                            EvalRow::group(Group::<T, P::Row> {
+                                key,
+                                rows: Arc::new(rows),
+                                input: PhantomData,
+                            })
+                        }))
+                })
             },
         ))
     }
@@ -198,17 +209,24 @@ impl<T: 'static> Query<T> {
         Grouped(Query::new(
             input.tables.clone(),
             move |params| validate.validate(params),
-            move |data, params, output| {
-                let mut rows = Vec::new();
-                input.scan(data, params, &mut |row| {
-                    rows.push(row.clone());
-                    Ok(())
-                })?;
-                output(&EvalRow::group(Group::<T, ()> {
-                    key: (),
-                    rows: Arc::new(rows),
-                    input: PhantomData,
-                }))
+            move || {
+                let mut input = input.cursor();
+                let mut emitted = false;
+                Box::new(move |data, params, work| {
+                    if emitted {
+                        return Ok(None);
+                    }
+                    let mut rows = Vec::new();
+                    while let Some(row) = input(data, params, work)? {
+                        rows.push(row);
+                    }
+                    emitted = true;
+                    Ok(Some(EvalRow::group(Group::<T, ()> {
+                        key: (),
+                        rows: Arc::new(rows),
+                        input: PhantomData,
+                    })))
+                })
             },
         ))
     }

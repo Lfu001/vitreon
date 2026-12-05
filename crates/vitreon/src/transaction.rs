@@ -10,12 +10,13 @@ use std::{
 };
 
 use crate::{
-    AbortCause, Bound, CommitError, EncodedParams, EncodedScalar, ExecutionError, Params,
-    Predicate, Prepared, ReadError, ReadOperation, RecordError, ScalarValue, SubmitError,
-    TicketError, WriteOperation,
+    AbortCause, BatchedError, Bound, CommitError, EncodedParams, EncodedScalar, ExecutionError,
+    Params, Predicate, Prepared, ReadError, ReadOperation, RecordError, ScalarValue, StreamError,
+    StreamOptions, SubmitError, TicketError, WriteOperation,
     concurrency::{Lease, Owner, RowId},
     database::{Admission, Data, Store},
     schema::Invariant,
+    stream::{Cursor, ScanWork},
 };
 
 /// The maximum number of automatic retries for a transaction.
@@ -57,7 +58,8 @@ pub struct Transaction<S> {
     retries_left: u32,
     lease: Option<Lease>,
     identities: HashMap<u64, i64>,
-    aborted: Option<AbortCause>,
+    aborted: Option<TransactionAbort>,
+    incomplete_read: bool,
     schema: Invariant<S>,
 }
 
@@ -79,6 +81,7 @@ impl<S> Transaction<S> {
             retries_left: retry_policy.max_retries,
             identities: HashMap::new(),
             aborted: None,
+            incomplete_read: false,
             schema: PhantomData,
         }
     }
@@ -97,6 +100,8 @@ impl<S> Transaction<S> {
     /// A successful submission appends these commands to the transaction's
     /// execution sequence. Automatic retry executes that sequence again with
     /// the same bound parameters and newly evaluated reads and writes.
+    /// An ordinary [batched read](CommandEncoder::read_batched) captures its
+    /// inputs during submission and may finish evaluation later.
     ///
     /// A locking selection or mutation may wait for another transaction.
     /// After the wait, the attempt is checked for intervening commits before
@@ -104,16 +109,32 @@ impl<S> Transaction<S> {
     /// Dropping an in-progress submission aborts the transaction and releases
     /// locks. Execution failure also aborts the transaction and discards every
     /// staged write.
+    /// [`submit_batched`](Self::submit_batched) reports batched work limits
+    /// and stream cancellation directly.
     pub async fn submit(&mut self, buffer: CommandBuffer) -> Result<(), SubmitError> {
+        self.submit_batched(buffer)
+            .await
+            .map_err(|error| match error {
+                BatchedError::Submit(error) => error,
+                BatchedError::Stream(error) => SubmitError::Aborted(error.into_execution_error()),
+                _ => unreachable!("submission errors"),
+            })
+    }
+
+    /// Submit a buffer and report batched work limits and cancellation directly.
+    ///
+    /// Accepts ordinary commands and batched reads in the same buffer.
+    /// See [`submit`](Self::submit) for order and locking guarantees.
+    pub async fn submit_batched(&mut self, buffer: CommandBuffer) -> Result<(), BatchedError> {
         if !Arc::ptr_eq(&self.context, &buffer.context) {
-            return Err(SubmitError::WrongTransaction);
+            return Err(SubmitError::WrongTransaction.into());
         }
-        let lease = self.take_lease().map_err(submit_abort)?;
+        let lease = self.take_lease().map_err(TransactionAbort::submit_error)?;
         let result = self.run_attempt(&lease, &buffer.recorded, false).await;
         if let Err(cause) = result {
             self.replay = None;
             self.aborted = Some(cause.clone());
-            return Err(submit_abort(cause));
+            return Err(cause.submit_error());
         }
         if let Some(replay) = &mut self.replay {
             replay.extend(buffer.recorded);
@@ -127,7 +148,7 @@ impl<S> Transaction<S> {
         lease: &Lease,
         commands: &[Command],
         mut replayed: bool,
-    ) -> Result<(), AbortCause> {
+    ) -> Result<(), TransactionAbort> {
         loop {
             let replay = if replayed {
                 self.replay.as_deref().expect("restart verified replay")
@@ -170,17 +191,61 @@ impl<S> Transaction<S> {
         ticket: ReadTicket<R>,
     ) -> Result<Rows<'_, R>, ReadError> {
         if let Some(cause) = self.abort_cause() {
-            return Err(match cause {
-                AbortCause::Execution(cause) => ReadError::Aborted(cause),
-                cause => ReadError::Serialization(cause),
-            });
+            return Err(read_abort(cause.into_legacy()));
         }
-        let rows: Vec<R> = resolve(&self.context, ticket.ticket, &mut self.attempt.reads)?;
-        self.replay = None;
+        let ReadRows::Buffered(rows) = self.take_read(ticket)? else {
+            unreachable!("eager reads are buffered");
+        };
         Ok(Rows {
-            rows: rows.into_iter(),
+            rows,
             tx: PhantomData,
         })
+    }
+
+    /// Open the stream for a submitted batched read.
+    ///
+    /// Opening a stream disables automatic replay. The stream holds the
+    /// transaction borrow until it is consumed or dropped.
+    pub async fn readback_batched<R: Send + Sync + 'static>(
+        &mut self,
+        ticket: BatchedReadTicket<R>,
+    ) -> Result<BatchedRows<'_, R>, BatchedError> {
+        if let Some(cause) = self.abort_cause() {
+            return Err(cause.read_error());
+        }
+        let rows = self.take_read(ticket.read).map_err(ReadError::from)?;
+        self.incomplete_read = true;
+        Ok(BatchedRows::new(
+            rows,
+            ticket.options,
+            ReadAbort {
+                cause: &mut self.aborted,
+                lease: &mut self.lease,
+                attempt: &mut self.attempt,
+                base: &self.base,
+                incomplete: &mut self.incomplete_read,
+            },
+        ))
+    }
+
+    fn take_read<R: Send + Sync + 'static>(
+        &mut self,
+        ticket: ReadTicket<R>,
+    ) -> Result<ReadRows<R>, TicketError> {
+        if !Arc::ptr_eq(&self.context, &ticket.ticket.context) {
+            return Err(TicketError::WrongTransaction);
+        }
+        let rows = self
+            .attempt
+            .reads
+            .remove(&ticket.ticket.id)
+            .ok_or(TicketError::NotSubmitted)?;
+        let rows = *rows
+            .into_value()
+            .downcast::<ReadRows<R>>()
+            .expect("the command and ticket share a row type");
+        self.replay = None;
+        Ok(rows)
     }
 
     /// Commit the writes and make their outputs available.
@@ -190,9 +255,28 @@ impl<S> Transaction<S> {
     /// The returned write outputs come from the successful attempt. Dropping
     /// a commit that is still waiting for a row lock discards the transaction's
     /// writes and releases its locks.
-    pub async fn commit(mut self) -> Result<Committed, CommitError> {
-        let lease = self.take_lease().map_err(CommitError::NotCommitted)?;
+    /// [`commit_batched`](Self::commit_batched) reports batched work limits
+    /// and stream cancellation directly.
+    pub async fn commit(self) -> Result<Committed, CommitError> {
+        self.commit_batched().await.map_err(|error| match error {
+            BatchedError::Commit(error) => error,
+            BatchedError::Stream(error) => {
+                CommitError::NotCommitted(error.into_execution_error().into())
+            }
+            _ => unreachable!("commit errors"),
+        })
+    }
+
+    /// Commit and report batched work limits and cancellation directly.
+    ///
+    /// A submitted batched read is checked before publication, even when it
+    /// was never opened. See [`commit`](Self::commit) for retry guarantees.
+    pub async fn commit_batched(mut self) -> Result<Committed, BatchedError> {
+        let lease = self.take_lease().map_err(TransactionAbort::commit_error)?;
         loop {
+            self.attempt
+                .finish_pending()
+                .map_err(|error| TransactionAbort::from(error).commit_error())?;
             let publication = if self.attempt.writes.is_empty() {
                 Admission::Granted
             } else {
@@ -214,13 +298,13 @@ impl<S> Transaction<S> {
                     });
                 }
                 Admission::Deadlock => {
-                    return Err(CommitError::NotCommitted(ExecutionError::Deadlock.into()));
+                    return Err(CommitError::NotCommitted(ExecutionError::Deadlock.into()).into());
                 }
                 Admission::Stale => {
                     self.restart().map_err(CommitError::NotCommitted)?;
                     self.run_attempt(&lease, &[], true)
                         .await
-                        .map_err(CommitError::NotCommitted)?;
+                        .map_err(TransactionAbort::commit_error)?;
                 }
             }
         }
@@ -241,20 +325,26 @@ impl<S> Transaction<S> {
         Ok(())
     }
 
-    fn abort_cause(&self) -> Option<AbortCause> {
-        self.aborted.clone().or_else(|| {
-            self.lease
-                .is_none()
-                .then(|| ExecutionError::Canceled.into())
-        })
+    fn abort_cause(&self) -> Option<TransactionAbort> {
+        self.aborted
+            .clone()
+            .or_else(|| self.incomplete_read.then(|| StreamError::Canceled.into()))
+            .or_else(|| {
+                self.lease
+                    .is_none()
+                    .then(|| AbortCause::from(ExecutionError::Canceled).into())
+            })
     }
 
-    fn take_lease(&mut self) -> Result<Lease, AbortCause> {
-        self.lease.take().ok_or_else(|| {
-            self.aborted
-                .clone()
-                .unwrap_or_else(|| ExecutionError::Canceled.into())
-        })
+    fn take_lease(&mut self) -> Result<Lease, TransactionAbort> {
+        if let Some(cause) = self.abort_cause() {
+            self.lease.take();
+            return Err(cause);
+        }
+        Ok(self
+            .lease
+            .take()
+            .expect("an active transaction owns its lease"))
     }
 }
 
@@ -262,6 +352,64 @@ fn submit_abort(cause: AbortCause) -> SubmitError {
     match cause {
         AbortCause::Execution(cause) => SubmitError::Aborted(cause),
         cause => SubmitError::Serialization(cause),
+    }
+}
+
+fn read_abort(cause: AbortCause) -> ReadError {
+    match cause {
+        AbortCause::Execution(cause) => ReadError::Aborted(cause),
+        cause => ReadError::Serialization(cause),
+    }
+}
+
+#[derive(Clone)]
+enum TransactionAbort {
+    Ordinary(AbortCause),
+    Stream(StreamError),
+}
+
+impl From<AbortCause> for TransactionAbort {
+    fn from(cause: AbortCause) -> Self {
+        Self::Ordinary(cause)
+    }
+}
+
+impl From<StreamError> for TransactionAbort {
+    fn from(error: StreamError) -> Self {
+        match error {
+            StreamError::Execution(error) => Self::Ordinary(error.into()),
+            error => Self::Stream(error),
+        }
+    }
+}
+
+impl TransactionAbort {
+    fn into_legacy(self) -> AbortCause {
+        match self {
+            Self::Ordinary(cause) => cause,
+            Self::Stream(error) => error.into_execution_error().into(),
+        }
+    }
+
+    fn submit_error(self) -> BatchedError {
+        match self {
+            Self::Ordinary(cause) => submit_abort(cause).into(),
+            Self::Stream(error) => error.into(),
+        }
+    }
+
+    fn read_error(self) -> BatchedError {
+        match self {
+            Self::Ordinary(cause) => read_abort(cause).into(),
+            Self::Stream(error) => error.into(),
+        }
+    }
+
+    fn commit_error(self) -> BatchedError {
+        match self {
+            Self::Ordinary(cause) => CommitError::NotCommitted(cause).into(),
+            Self::Stream(error) => error.into(),
+        }
     }
 }
 
@@ -274,7 +422,8 @@ struct Access {
 
 struct Attempt {
     data: Data,
-    reads: Results,
+    reads: HashMap<u64, Box<dyn StoredRead>>,
+    pending: Vec<u64>,
     writes: Results,
     access: Access,
 }
@@ -287,7 +436,7 @@ struct Execution<'a> {
 
 enum AttemptFailure {
     Stale,
-    Execution(ExecutionError),
+    Execution(StreamError),
 }
 
 impl Attempt {
@@ -295,6 +444,7 @@ impl Attempt {
         Self {
             data: base.clone(),
             reads: HashMap::new(),
+            pending: Vec::new(),
             writes: HashMap::new(),
             access: Access::default(),
         }
@@ -313,8 +463,11 @@ impl Attempt {
                 identities,
             };
             let written = match &command.kind {
-                Kind::Read(read) => {
+                Kind::Read { read, deferred } => {
                     let rows = self.read(read, execution).await?;
+                    if *deferred {
+                        self.pending.push(command.id);
+                    }
                     self.reads.insert(command.id, rows);
                     continue;
                 }
@@ -346,22 +499,32 @@ impl Attempt {
         Ok(())
     }
 
-    async fn read<R: Send>(
+    fn finish_pending(&mut self) -> Result<(), StreamError> {
+        for id in self.pending.drain(..) {
+            if let Some(mut rows) = self.reads.remove(&id) {
+                rows.finish()?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn read<R: Send, E: Send + Into<StreamError>>(
         &mut self,
-        read: &Read<R>,
+        read: &Read<R, E>,
         execution: &Execution<'_>,
     ) -> Result<R, AttemptFailure> {
         let result = read(&self.data, &mut self.access);
         self.admit(execution, result).await
     }
 
-    async fn admit<R: Send>(
+    async fn admit<R: Send, E: Send + Into<StreamError>>(
         &self,
         execution: &Execution<'_>,
-        result: Result<R, ExecutionError>,
+        result: Result<R, E>,
     ) -> Result<R, AttemptFailure> {
+        let execution_failure = |error: E| AttemptFailure::Execution(error.into());
         if self.access.locked.is_none() && self.access.touched.is_empty() {
-            return result.map_err(AttemptFailure::Execution);
+            return result.map_err(execution_failure);
         }
         // Validate after waiting before delivering a result or a tentative
         // error. An admitted locking read precedes commands that consume it.
@@ -377,9 +540,9 @@ impl Attempt {
             )
             .await;
         match admission {
-            Admission::Granted => result.map_err(AttemptFailure::Execution),
+            Admission::Granted => result.map_err(execution_failure),
             Admission::Stale => Err(AttemptFailure::Stale),
-            Admission::Deadlock => Err(AttemptFailure::Execution(ExecutionError::Deadlock)),
+            Admission::Deadlock => Err(AttemptFailure::Execution(ExecutionError::Deadlock.into())),
         }
     }
 }
@@ -438,16 +601,67 @@ impl<S> CommandEncoder<S> {
         &mut self,
         bound: Bound<S, P, O>,
     ) -> Result<ReadTicket<O::Row>, RecordError> {
-        if bound.operation.locks_rows() {
+        self.record_read(bound, None)
+    }
+
+    /// Record a bounded, typed result stream and return its read ticket.
+    ///
+    /// The attempt captures the read's input at this position in the command
+    /// sequence. Ordinary reads evaluate on demand during readback and can
+    /// report execution errors after yielding rows. Sorting can require
+    /// examining the input before any rows are returned.
+    ///
+    /// A locking read evaluates and acquires its locks during submission.
+    /// An unopened non-locking read is checked before commit, even when its
+    /// ticket was discarded. Opening any stream disables automatic replay.
+    /// Dropping an opened batched stream before observing its normal end
+    /// aborts the transaction. Use [`Transaction::readback_batched`] to open
+    /// the stream and confirm its completion before committing.
+    pub fn read_batched<P: Params, O: ReadOperation>(
+        &mut self,
+        bound: Bound<S, P, O>,
+        options: StreamOptions,
+    ) -> Result<BatchedReadTicket<O::Row>, RecordError> {
+        let read = self.record_read(bound, Some(options))?;
+        Ok(BatchedReadTicket { read, options })
+    }
+
+    fn record_read<P: Params, O: ReadOperation>(
+        &mut self,
+        bound: Bound<S, P, O>,
+        options: Option<StreamOptions>,
+    ) -> Result<ReadTicket<O::Row>, RecordError> {
+        let locks_rows = bound.operation.locks_rows();
+        if locks_rows {
             self.check_write(&bound.database)?;
         } else {
             self.check_database(&bound.database)?;
         }
-        let read = Box::new(move |data: &Data, access: &mut Access| {
-            execute_read(&*bound.operation, &bound.params, data, access).map(boxed)
+
+        let params = Arc::new(bound.params);
+        let deferred = options.filter(|_| !locks_rows);
+        let read: Read<Box<dyn StoredRead>, StreamError> = Box::new(move |data, access| {
+            let rows = if let Some(options) = deferred {
+                access.dependencies.extend(bound.operation.tables());
+                ReadRows::Deferred {
+                    cursor: bound.operation.clone().cursor(),
+                    data: data.clone(),
+                    params: params.clone(),
+                    work: options.work(),
+                }
+            } else {
+                let mut work = options.map_or_else(ScanWork::default, StreamOptions::work);
+                let rows =
+                    execute_read_with_work(&*bound.operation, &params, data, access, &mut work)?;
+                ReadRows::Buffered(rows.into_iter())
+            };
+            Ok(Box::new(rows))
         });
         Ok(ReadTicket {
-            ticket: self.record(Kind::Read(read))?,
+            ticket: self.record(Kind::Read {
+                read,
+                deferred: deferred.is_some(),
+            })?,
             row: PhantomData,
         })
     }
@@ -606,7 +820,7 @@ pub struct CommandBuffer {
 
 type Value = Box<dyn Any + Send + Sync>;
 type Results = HashMap<u64, Value>;
-type Read<R> = Box<dyn Fn(&Data, &mut Access) -> Result<R, ExecutionError> + Send + Sync>;
+type Read<R, E = ExecutionError> = Box<dyn Fn(&Data, &mut Access) -> Result<R, E> + Send + Sync>;
 type Write = Box<
     dyn Fn(&mut Data, &mut Access, &mut IdentitySlot<'_>) -> Result<Value, ExecutionError>
         + Send
@@ -634,8 +848,19 @@ fn execute_read<O: ReadOperation>(
     data: &Data,
     access: &mut Access,
 ) -> Result<Vec<O::Row>, ExecutionError> {
+    execute_read_with_work(operation, params, data, access, &mut ScanWork::default())
+        .map_err(StreamError::into_execution_error)
+}
+
+fn execute_read_with_work<O: ReadOperation>(
+    operation: &O,
+    params: &EncodedParams,
+    data: &Data,
+    access: &mut Access,
+    work: &mut ScanWork,
+) -> Result<Vec<O::Row>, StreamError> {
     access.dependencies.extend(operation.tables());
-    operation.execute(data, params, &mut access.locked)
+    operation.execute(data, params, &mut access.locked, work)
 }
 
 fn execute_write<O: WriteOperation>(
@@ -655,7 +880,10 @@ fn execute_write<O: WriteOperation>(
 }
 
 enum Kind {
-    Read(Read<Value>),
+    Read {
+        read: Read<Box<dyn StoredRead>, StreamError>,
+        deferred: bool,
+    },
     Write(Write),
     Conditional {
         predicate: Read<bool>,
@@ -684,13 +912,83 @@ pub struct ReadTicket<R> {
     row: Invariant<R>,
 }
 
+/// A reference to one recorded batched read and the type of row it returns.
+pub struct BatchedReadTicket<R> {
+    read: ReadTicket<R>,
+    options: StreamOptions,
+}
+
 /// A reference to one recorded write operation and the type it outputs.
 pub struct WriteTicket<O> {
     ticket: Ticket,
     output: Invariant<O>,
 }
 
-/// Rows from a submitted read. Holds the transaction borrow while in use.
+trait StoredRead: Send + Sync {
+    fn finish(&mut self) -> Result<(), StreamError>;
+    fn into_value(self: Box<Self>) -> Value;
+}
+
+enum ReadRows<R> {
+    Buffered(IntoIter<R>),
+    Deferred {
+        cursor: Cursor<R>,
+        data: Data,
+        params: Arc<EncodedParams>,
+        work: ScanWork,
+    },
+}
+
+impl<R> ReadRows<R> {
+    fn next(&mut self) -> Result<Option<R>, StreamError> {
+        match self {
+            Self::Buffered(rows) => Ok(rows.next()),
+            Self::Deferred {
+                cursor,
+                data,
+                params,
+                work,
+                ..
+            } => cursor(data, params, work),
+        }
+    }
+}
+
+impl<R: Send + Sync + 'static> StoredRead for ReadRows<R> {
+    fn finish(&mut self) -> Result<(), StreamError> {
+        if matches!(self, Self::Deferred { .. }) {
+            while self.next()?.is_some() {}
+        }
+        Ok(())
+    }
+
+    fn into_value(self: Box<Self>) -> Value {
+        self
+    }
+}
+
+struct ReadAbort<'tx> {
+    cause: &'tx mut Option<TransactionAbort>,
+    lease: &'tx mut Option<Lease>,
+    attempt: &'tx mut Attempt,
+    base: &'tx Data,
+    incomplete: &'tx mut bool,
+}
+
+impl ReadAbort<'_> {
+    fn abort(self, error: StreamError) {
+        *self.incomplete = false;
+        *self.cause = Some(error.into());
+        *self.attempt = Attempt::new(self.base);
+        self.lease.take();
+    }
+
+    fn complete(self) {
+        *self.incomplete = false;
+    }
+}
+
+/// Rows from a submitted eager read. Holds the transaction borrow while in use.
 pub struct Rows<'tx, R> {
     rows: IntoIter<R>,
     tx: PhantomData<&'tx mut ()>,
@@ -700,6 +998,124 @@ impl<R> Rows<'_, R> {
     /// Return the next row, or `None` at the end of the results.
     pub async fn try_next(&mut self) -> Result<Option<R>, ReadError> {
         Ok(self.rows.next())
+    }
+}
+
+/// Rows from a submitted batched read.
+///
+/// A returned row or batch is provisional until normal end-of-stream is
+/// observed. A terminal error aborts the transaction, discards staged writes,
+/// and is returned again on subsequent fetches. Successful completion of the
+/// stream does not commit the transaction.
+pub struct BatchedRows<'tx, R> {
+    rows: Option<ReadRows<R>>,
+    failure: Option<StreamError>,
+    abort: Option<ReadAbort<'tx>>,
+    options: StreamOptions,
+}
+
+impl<'tx, R> BatchedRows<'tx, R> {
+    fn new(rows: ReadRows<R>, options: StreamOptions, abort: ReadAbort<'tx>) -> Self {
+        Self {
+            options,
+            rows: Some(rows),
+            failure: None,
+            abort: Some(abort),
+        }
+    }
+
+    /// Fetch one row. `Ok(None)` confirms normal completion, even for no rows.
+    pub async fn try_next(&mut self) -> Result<Option<R>, StreamError> {
+        let next = self.step()?;
+        if next.is_none() {
+            self.complete();
+        }
+        Ok(next)
+    }
+
+    /// Fetch a nonempty batch in result order.
+    ///
+    /// Batches contain up to the configured number of rows. If an error
+    /// follows rows in the same batch, those rows are returned first and the
+    /// next fetch reports the error. Keep fetching until `Ok(None)` to
+    /// confirm normal completion.
+    pub async fn try_next_batch(&mut self) -> Result<Option<Vec<R>>, StreamError> {
+        let mut batch = Vec::new();
+        let max_rows = self.options.batch_rows();
+        while batch.len() < max_rows {
+            match self.step() {
+                Ok(Some(row)) => batch.push(row),
+                Ok(None) if batch.is_empty() => {
+                    self.complete();
+                    return Ok(None);
+                }
+                Err(error) if batch.is_empty() => return Err(error),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Ok(Some(batch))
+    }
+
+    /// Collect all remaining rows, returning them only after normal completion.
+    ///
+    /// On failure, any accumulated rows are dropped and the error is returned.
+    /// Rows the application already fetched are outside this operation.
+    pub async fn try_collect(mut self) -> Result<Vec<R>, StreamError> {
+        let mut complete = Vec::new();
+        while let Some(batch) = self.try_next_batch().await? {
+            complete.extend(batch);
+        }
+        Ok(complete)
+    }
+
+    /// Cancel an unfinished stream and abort its transaction.
+    ///
+    /// Subsequent fetches return [`StreamError::Canceled`]. Canceling
+    /// after observing normal completion or a terminal error has no effect.
+    pub fn cancel(&mut self) {
+        if self.abort.is_some() {
+            self.fail(StreamError::Canceled);
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<R>, StreamError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let Some(rows) = self.rows.as_mut() else {
+            return Ok(None);
+        };
+        match rows.next() {
+            Ok(Some(row)) => Ok(Some(row)),
+            Ok(None) => {
+                self.rows = None;
+                Ok(None)
+            }
+            Err(error) => {
+                self.fail(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn fail(&mut self, error: StreamError) {
+        self.rows = None;
+        self.failure = Some(error.clone());
+        if let Some(abort) = self.abort.take() {
+            abort.abort(error);
+        }
+    }
+
+    fn complete(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.complete();
+        }
+    }
+}
+
+impl<R> Drop for BatchedRows<'_, R> {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 

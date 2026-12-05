@@ -1,12 +1,13 @@
-use std::{any::TypeId, cmp::Ordering, collections::HashSet, hash::Hash};
+use std::{any::TypeId, cmp::Ordering, collections::HashSet, hash::Hash, sync::Arc};
 
 use crate::{
-    Column, EncodedParams, EvalRow, ExecutionError, Expr, Operation, Order, Param, Predicate,
-    PrepareError, ReadOperation, ScalarValue, Table,
+    Column, EncodedParams, EncodedScalar, EvalRow, ExecutionError, Expr, Operation, Order, Param,
+    Predicate, PrepareError, ReadOperation, ScalarValue, StreamError, Table,
     concurrency::RowId,
     database::Data,
     expression::{SortValue, matches},
     operation::sealed,
+    stream::{Cursor, ScanWork},
 };
 
 mod projection_sealed {
@@ -84,32 +85,27 @@ tuple_projection!(A: 0, B: 1, C: 2, D: 3, E: 4);
 tuple_projection!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
 
 type Validate = dyn Fn(TypeId) -> Result<(), PrepareError> + Send + Sync;
-type Scan =
-    dyn Fn(&Data, &EncodedParams, &mut Consumer) -> Result<(), ExecutionError> + Send + Sync;
-type Consumer<'a> = dyn FnMut(&EvalRow) -> Result<(), ExecutionError> + 'a;
+type Open = dyn Fn() -> Cursor<EvalRow> + Send + Sync;
 
 /// A typed row source before projection. Use it to filter, group, or join tables.
 pub struct Query<T> {
     pub(crate) tables: Vec<TypeId>,
     validate: Box<Validate>,
-    scan: Box<Scan>,
-    filters: Vec<Expr<T, Option<bool>>>,
+    open: Box<Open>,
+    filters: Arc<Vec<Expr<T, Option<bool>>>>,
 }
 
 impl<T: 'static> Query<T> {
     pub(crate) fn new(
         tables: Vec<TypeId>,
         validate: impl Fn(TypeId) -> Result<(), PrepareError> + Send + Sync + 'static,
-        scan: impl Fn(&Data, &EncodedParams, &mut Consumer) -> Result<(), ExecutionError>
-        + Send
-        + Sync
-        + 'static,
+        open: impl Fn() -> Cursor<EvalRow> + Send + Sync + 'static,
     ) -> Self {
         Self {
             tables,
             validate: Box::new(validate),
-            scan: Box::new(scan),
-            filters: Vec::new(),
+            open: Box::new(open),
+            filters: Arc::new(Vec::new()),
         }
     }
 
@@ -121,11 +117,16 @@ impl<T: 'static> Query<T> {
         Self::new(
             vec![TypeId::of::<T>()],
             |_| Ok(()),
-            |data, _, consume| {
-                for row in data.rows::<T>() {
-                    consume(row)?;
-                }
-                Ok(())
+            || {
+                let mut next = 0;
+                Box::new(move |data, _, work| {
+                    let Some(row) = data.rows::<T>().get(next) else {
+                        return Ok(None);
+                    };
+                    work.step()?;
+                    next += 1;
+                    Ok(Some(row.clone()))
+                })
             },
         )
     }
@@ -134,7 +135,8 @@ impl<T: 'static> Query<T> {
     ///
     /// The temporary database builds the index on the first lookup for a table
     /// version and shares it across readers of that version. Lookup returns all
-    /// equal non-NULL rows. A NULL argument matches no rows.
+    /// equal non-NULL rows. A NULL argument matches no rows. A batched read
+    /// uses a scan so that all examined rows are subject to its work budget.
     pub fn lookup<V: ScalarValue>(column: Column<T, V>, value: Param<V>) -> Self
     where
         T: Table,
@@ -142,18 +144,45 @@ impl<T: 'static> Query<T> {
         Self::new(
             vec![TypeId::of::<T>()],
             move |layout| value.__validate_layout(layout),
-            move |data, params, consume| {
-                for row in data.lookup(column, value.get(params)) {
-                    consume(row)?;
-                }
-                Ok(())
+            move || {
+                let mut next = 0;
+                let mut index_positions = None;
+                let mut encoded = None;
+                Box::new(move |data, params, work| {
+                    let value =
+                        encoded.get_or_insert_with(|| EncodedScalar::new(value.get(params)));
+                    if value.is_null() {
+                        return Ok(None);
+                    }
+
+                    let rows = data.rows::<T>();
+                    // A bounded read must account for scanning a cold table.
+                    // The indexed eager path may build an index for the whole version.
+                    if work.is_bounded() {
+                        for row in &rows[next..] {
+                            work.step()?;
+                            next += 1;
+                            if &row.get::<crate::EncodedRow>()[column.index] == value {
+                                return Ok(Some(row.clone()));
+                            }
+                        }
+                        return Ok(None);
+                    }
+
+                    let positions =
+                        index_positions.get_or_insert_with(|| data.lookup_positions(column, value));
+                    Ok(positions.get(next).map(|position| {
+                        next += 1;
+                        rows[*position].clone()
+                    }))
+                })
             },
         )
     }
 
     /// Keep only rows whose predicate is TRUE.
     pub fn filter(mut self, predicate: Expr<T, impl Predicate>) -> Self {
-        self.filters.push(predicate.predicate());
+        Arc::make_mut(&mut self.filters).push(predicate.predicate());
         self
     }
 
@@ -172,45 +201,34 @@ impl<T: 'static> Query<T> {
 
     pub(crate) fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
         (self.validate)(params)?;
-        for filter in &self.filters {
+        for filter in self.filters.iter() {
             filter.validate(params)?;
         }
         Ok(())
     }
 
-    pub(crate) fn scan(
-        &self,
-        data: &Data,
-        params: &EncodedParams,
-        consume: &mut Consumer,
-    ) -> Result<(), ExecutionError> {
-        self.scan_reporting_filter_errors(data, params, consume, |_| {})
-    }
-
-    fn scan_reporting_filter_errors(
-        &self,
-        data: &Data,
-        params: &EncodedParams,
-        consume: &mut Consumer,
-        mut failed: impl FnMut(&EvalRow),
-    ) -> Result<(), ExecutionError> {
-        (self.scan)(
-            data,
-            params,
-            &mut |row| match matches(row, params, &self.filters) {
-                Ok(true) => consume(row),
-                Ok(false) => Ok(()),
-                Err(error) => {
-                    failed(row);
-                    Err(error)
+    pub(crate) fn cursor(&self) -> Cursor<EvalRow> {
+        let mut source = (self.open)();
+        let filters = self.filters.clone();
+        Box::new(move |data, params, work| {
+            while let Some(row) = source(data, params, work)? {
+                match matches(&row, params, &filters) {
+                    Ok(true) => return Ok(Some(row)),
+                    Ok(false) => {}
+                    Err(error) => {
+                        work.failed_filter = Some(row);
+                        return Err(error.into());
+                    }
                 }
-            },
-        )
+            }
+            Ok(None)
+        })
     }
 }
 
 type Selected<R> = (R, Option<RowId>);
-type Distinct<R> = fn(&mut Vec<Selected<R>>);
+type Seen<R> = Box<dyn FnMut(&R) -> bool + Send + Sync>;
+type Distinct<R> = fn() -> Seen<R>;
 
 /// A typed selection from a table, join, or grouped source.
 pub struct Select<T, R> {
@@ -250,9 +268,9 @@ impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
     where
         R: Clone + Eq + Hash,
     {
-        self.distinct = Some(|rows| {
+        self.distinct = Some(|| {
             let mut seen = HashSet::new();
-            rows.retain(|(row, _)| seen.insert(row.clone()));
+            Box::new(move |row| seen.insert(row.clone()))
         });
         self
     }
@@ -281,37 +299,30 @@ impl<T: Table, R: Send + Sync + 'static> Select<T, R> {
     }
 }
 
-#[allow(private_interfaces)]
-impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
-    fn locks_rows(&self) -> bool {
-        self.lock_rows
-    }
-
-    fn execute(
+impl<T: 'static, R: Send + Sync + 'static> Select<T, R> {
+    fn materialize(
         &self,
         data: &Data,
         params: &EncodedParams,
         locked: &mut Option<HashSet<RowId>>,
-    ) -> Result<Vec<R>, ExecutionError> {
+        work: &mut ScanWork,
+    ) -> Result<Vec<R>, StreamError> {
         let mut selected = Vec::<(Vec<SortValue>, Selected<R>)>::new();
         let mut failed_projection = None;
-        let mut failed_filter = None;
-        let scanned = self.source.scan_reporting_filter_errors(
-            data,
-            params,
-            &mut |row| {
+        let mut source = self.source.cursor();
+        let scanned = (|| {
+            while let Some(row) = source(data, params, work)? {
                 failed_projection = self.lock_rows.then(|| row.id().clone());
                 let keys = self
                     .order
                     .iter()
-                    .map(|term| (term.key)(row, params))
+                    .map(|term| (term.key)(&row, params))
                     .collect::<Result<_, _>>()?;
-                let projected = self.projection.__project(row, params)?;
+                let projected = self.projection.__project(&row, params)?;
                 selected.push((keys, (projected, failed_projection.take())));
-                Ok(())
-            },
-            |row| failed_filter = self.lock_rows.then(|| row.id().clone()),
-        );
+            }
+            Ok(())
+        })();
         if let Err(error) = scanned {
             if self.lock_rows {
                 // A failed selection has no final page. Its prospective locks
@@ -321,7 +332,7 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
                         .into_iter()
                         .filter_map(|(_, (_, id))| id)
                         .chain(failed_projection)
-                        .chain(failed_filter),
+                        .chain(work.failed_filter.take().map(|row| row.id().clone())),
                 );
             }
             return Err(error);
@@ -337,15 +348,14 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
                     .unwrap_or(Ordering::Equal)
             });
         }
-        let mut rows = selected.into_iter().map(|(_, row)| row).collect();
-        if let Some(distinct) = self.distinct {
-            distinct(&mut rows);
-        }
+        let mut distinct = self.distinct.map(|distinct| distinct());
         if self.lock_rows {
             locked.get_or_insert_with(HashSet::new);
         }
-        Ok(rows
+        Ok(selected
             .into_iter()
+            .map(|(_, row)| row)
+            .filter(|(row, _)| distinct.as_mut().is_none_or(|unseen| unseen(row)))
             .skip(self.offset)
             .take(self.limit)
             .map(|(row, id)| {
@@ -355,6 +365,56 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
                 row
             })
             .collect())
+    }
+}
+
+#[allow(private_interfaces)]
+impl<T: 'static, R: Send + Sync + 'static> sealed::Read<R> for Select<T, R> {
+    fn locks_rows(&self) -> bool {
+        self.lock_rows
+    }
+
+    fn execute(
+        &self,
+        data: &Data,
+        params: &EncodedParams,
+        locked: &mut Option<HashSet<RowId>>,
+        work: &mut ScanWork,
+    ) -> Result<Vec<R>, StreamError> {
+        self.materialize(data, params, locked, work)
+    }
+
+    fn cursor(self: Arc<Self>) -> Cursor<R> {
+        if !self.order.is_empty() {
+            let mut rows = None;
+            return Box::new(move |data, params, work| {
+                if rows.is_none() {
+                    rows = Some(self.materialize(data, params, &mut None, work)?.into_iter());
+                }
+                Ok(rows.as_mut().expect("materialized rows").next())
+            });
+        }
+
+        let mut source = self.source.cursor();
+        let mut offset = self.offset;
+        let mut limit = self.limit;
+        let mut distinct = self.distinct.map(|distinct| distinct());
+        Box::new(move |data, params, work| {
+            while let Some(row) = source(data, params, work)? {
+                // Retain eager expression semantics even outside the page.
+                let projected = self.projection.__project(&row, params)?;
+                if distinct.as_mut().is_some_and(|unseen| !unseen(&projected)) {
+                    continue;
+                }
+                if offset > 0 {
+                    offset -= 1;
+                } else if limit > 0 {
+                    limit -= 1;
+                    return Ok(Some(projected));
+                }
+            }
+            Ok(None)
+        })
     }
 }
 

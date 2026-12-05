@@ -2,7 +2,12 @@ use std::{any::TypeId, collections::HashSet, marker::PhantomData, sync::Arc};
 
 use crate::{
     BindError, EncodedParams, ExecutionError, ParamLayout, Params, PrepareError, Schema,
-    concurrency::RowId, database::Data, schema::Invariant, transaction::IdentitySlot,
+    StreamError,
+    concurrency::RowId,
+    database::Data,
+    schema::Invariant,
+    stream::{Cursor, ScanWork},
+    transaction::IdentitySlot,
 };
 
 /// A logical operation and the layout for its bound inputs.
@@ -103,7 +108,10 @@ pub(crate) mod sealed {
             data: &Data,
             params: &EncodedParams,
             locked: &mut Option<HashSet<RowId>>,
-        ) -> Result<Vec<R>, ExecutionError>;
+            work: &mut ScanWork,
+        ) -> Result<Vec<R>, StreamError>;
+
+        fn cursor(self: Arc<Self>) -> Cursor<R>;
     }
 
     pub trait Write<R>: Operation {

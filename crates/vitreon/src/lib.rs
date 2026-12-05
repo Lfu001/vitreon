@@ -7,6 +7,13 @@
 //! tickets after the transaction commits. [`CommandEncoder::write_if`] uses a
 //! typed query to conditionally execute a write within the same attempt.
 //!
+//! Record a read with [`CommandEncoder::read_batched`] and [`StreamOptions`]
+//! to limit work and fetch rows incrementally. [`BatchedRows::try_next_batch`]
+//! yields batches until explicit normal completion or a terminal error.
+//! [`BatchedRows::try_collect`] requires normal completion before returning the
+//! accumulated rows. [`Batch::try_from_iter`] limits the input to one
+//! atomic batch insert or upsert.
+//!
 //! Transactions are serializable. A conflicting attempt can be retried with
 //! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
 //! After successful [`Transaction::readback`], the application owns any retry.
@@ -76,6 +83,7 @@ mod query;
 mod row;
 mod scalar;
 mod schema;
+mod stream;
 pub mod table;
 mod transaction;
 
@@ -99,8 +107,9 @@ pub use query::{Projection, Query, Select};
 pub use row::{EncodedParams, EncodedRow, EncodedScalar, EvalRow};
 pub use scalar::{Date, Decimal, F64, Predicate, Scalar, ScalarValue, Timestamp, Uuid};
 pub use schema::{__table_id, ParamLayout, Params, Schema, Table};
+pub use stream::StreamOptions;
 pub use transaction::{
-    CommandBuffer, CommandEncoder, Committed, ReadTicket, RetryPolicy, Rows, Transaction,
-    WriteTicket,
+    BatchedReadTicket, BatchedRows, CommandBuffer, CommandEncoder, Committed, ReadTicket,
+    RetryPolicy, Rows, Transaction, WriteTicket,
 };
 pub use vitreon_derive::{Params, Schema, Table};

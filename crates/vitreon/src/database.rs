@@ -332,17 +332,16 @@ impl Data {
         &mut table.rows
     }
 
-    pub(crate) fn lookup<T: Table, V: ScalarValue>(
+    pub(crate) fn lookup_positions<T: Table, V: ScalarValue>(
         &self,
         column: Column<T, V>,
-        value: V,
-    ) -> impl Iterator<Item = &EvalRow> {
-        let value = EncodedScalar::new(value);
+        value: &EncodedScalar,
+    ) -> Arc<Vec<usize>> {
         self.tables
             .get(&TypeId::of::<T>())
             .filter(|_| !value.is_null())
-            .into_iter()
-            .flat_map(move |table| table.lookup(column.index, &value))
+            .and_then(|table| table.index(column.index).get(value).cloned())
+            .unwrap_or_default()
     }
 }
 
@@ -364,16 +363,6 @@ impl Clone for TableData {
 }
 
 impl TableData {
-    fn lookup<'a>(
-        &'a self,
-        column: usize,
-        value: &EncodedScalar,
-    ) -> impl Iterator<Item = &'a EvalRow> + use<'a> {
-        let index = self.index(column);
-        let matches = index.get(value).cloned().unwrap_or_default();
-        (0..matches.len()).map(move |i| &self.rows[matches[i]])
-    }
-
     fn index(&self, column: usize) -> Arc<EqualityIndex> {
         if let Some(index) = self.indexes.lock().unwrap().get(&column) {
             return index.clone();

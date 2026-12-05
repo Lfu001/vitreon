@@ -1,8 +1,7 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
-    Column, EncodedParams, EvalRow, ExecutionError, Expr, Predicate, Query, ScalarValue, Table,
-    database::Data, schema::Invariant,
+    Column, EvalRow, Expr, Predicate, Query, ScalarValue, Table, schema::Invariant, stream::Cursor,
 };
 
 /// A row of an inner join. Both input sides are present.
@@ -156,58 +155,81 @@ impl<L: 'static, R: 'static> Join<L, R> {
                 validate.right.validate(params)?;
                 validate.on.validate(params)
             },
-            move |data, params, output| {
-                join.scan(data, params, &mut |pair| {
-                    let row = match pair {
-                        Pair::Both(l, r) => Some(matched(l, r)),
-                        Pair::Left(l) => only_left.map(|emit| emit(l)),
-                        Pair::Right(r) => only_right.map(|emit| emit(r)),
-                    };
-                    if let Some(row) = row {
-                        output(&EvalRow::join(row))?;
+            move || {
+                let mut pairs = join.cursor();
+                Box::new(move |data, params, work| {
+                    while let Some(pair) = pairs(data, params, work)? {
+                        let row = match pair {
+                            Pair::Both(l, r) => Some(matched(l, r)),
+                            Pair::Left(l) => only_left.map(|emit| emit(l)),
+                            Pair::Right(r) => only_right.map(|emit| emit(r)),
+                        };
+                        if let Some(row) = row {
+                            return Ok(Some(EvalRow::join(row)));
+                        }
                     }
-                    Ok(())
+                    Ok(None)
                 })
             },
         )
     }
 
-    fn scan(
-        &self,
-        data: &Data,
-        params: &EncodedParams,
-        output: &mut dyn FnMut(Pair) -> Result<(), ExecutionError>,
-    ) -> Result<(), ExecutionError> {
-        let mut right = Vec::new();
-        self.right.scan(data, params, &mut |row| {
-            right.push((row.clone(), false));
-            Ok(())
-        })?;
-        self.left.scan(data, params, &mut |row| {
-            let left = row.clone();
-            let mut matched = false;
-            for (right, matched_right) in &mut right {
-                let row = EvalRow::join(InnerJoin::<L, R> {
-                    left: Present::new(left.clone()),
-                    right: Present::new(right.clone()),
-                });
-                if self.on.evaluate(&row, params)? == Some(true) {
-                    output(Pair::Both(left.clone(), right.clone()))?;
-                    matched = true;
-                    *matched_right = true;
+    fn cursor(&self) -> Cursor<Pair> {
+        let mut left = self.left.cursor();
+        let mut right = self.right.cursor();
+        let on = self.on.clone();
+
+        let mut right_rows = Vec::new();
+        let mut right_loaded = false;
+        let mut left_done = false;
+        let mut left_row = None;
+        let mut position = 0;
+        let mut matched_left = false;
+        Box::new(move |data, params, work| {
+            if !right_loaded {
+                while let Some(row) = right(data, params, work)? {
+                    right_rows.push((row, false));
+                }
+                right_loaded = true;
+            }
+
+            while !left_done {
+                if left_row.is_none() {
+                    left_row = left(data, params, work)?;
+                    position = 0;
+                    matched_left = false;
+                }
+                let Some(row) = &left_row else {
+                    left_done = true;
+                    break;
+                };
+                for (right, matched_right) in &mut right_rows[position..] {
+                    work.step()?;
+                    position += 1;
+                    let pair = EvalRow::join(InnerJoin::<L, R> {
+                        left: Present::new(row.clone()),
+                        right: Present::new(right.clone()),
+                    });
+                    if on.evaluate(&pair, params)? == Some(true) {
+                        matched_left = true;
+                        *matched_right = true;
+                        return Ok(Some(Pair::Both(row.clone(), right.clone())));
+                    }
+                }
+                let row = left_row.take().expect("left row was compared");
+                if !matched_left {
+                    return Ok(Some(Pair::Left(row)));
                 }
             }
-            if !matched {
-                output(Pair::Left(left))?;
+
+            for (right, matched) in &right_rows[position..] {
+                position += 1;
+                if !matched {
+                    return Ok(Some(Pair::Right(right.clone())));
+                }
             }
-            Ok(())
-        })?;
-        for (right, matched) in right {
-            if !matched {
-                output(Pair::Right(right))?;
-            }
-        }
-        Ok(())
+            Ok(None)
+        })
     }
 }
 
