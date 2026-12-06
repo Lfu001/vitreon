@@ -1,7 +1,8 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
-    Column, EvalRow, Expr, Predicate, Query, ScalarValue, Table, schema::Invariant, stream::Cursor,
+    Column, EvalRow, Expr, Predicate, Query, ScalarValue, Table, migration::Encoding,
+    schema::Invariant, stream::Cursor,
 };
 
 /// A row of an inner join. Both input sides are present.
@@ -60,9 +61,11 @@ impl<L: Table, R: 'static> JoinRow<Present<L>, R> {
 impl<L: 'static, R: 'static> JoinRow<Present<L>, R> {
     /// Evaluate an expression against the left input.
     pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, V> {
+        let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             (expression.evaluate)(&row.get::<Self>().left.0, params)
         })
+        .describe("join-left", &fingerprints)
     }
 }
 
@@ -76,6 +79,7 @@ impl<L: Table, R: 'static> JoinRow<Optional<L>, R> {
 impl<L: 'static, R: 'static> JoinRow<Optional<L>, R> {
     /// Evaluate against the left input when present, returning NULL otherwise.
     pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, Option<V::Value>> {
+        let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             row.get::<Self>()
                 .left
@@ -85,6 +89,7 @@ impl<L: 'static, R: 'static> JoinRow<Optional<L>, R> {
                 .transpose()
                 .map(|value| value.and_then(V::__value))
         })
+        .describe("join-left-optional", &fingerprints)
     }
 }
 
@@ -98,9 +103,11 @@ impl<L: 'static, R: Table> JoinRow<L, Present<R>> {
 impl<L: 'static, R: 'static> JoinRow<L, Present<R>> {
     /// Evaluate an expression against the right input.
     pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, V> {
+        let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             (expression.evaluate)(&row.get::<Self>().right.0, params)
         })
+        .describe("join-right", &fingerprints)
     }
 }
 
@@ -114,6 +121,7 @@ impl<L: 'static, R: Table> JoinRow<L, Optional<R>> {
 impl<L: 'static, R: 'static> JoinRow<L, Optional<R>> {
     /// Evaluate against the right input when present, returning NULL otherwise.
     pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, Option<V::Value>> {
+        let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             row.get::<Self>()
                 .right
@@ -123,6 +131,7 @@ impl<L: 'static, R: 'static> JoinRow<L, Optional<R>> {
                 .transpose()
                 .map(|value| value.and_then(V::__value))
         })
+        .describe("join-right-optional", &fingerprints)
     }
 }
 
@@ -148,8 +157,18 @@ impl<L: 'static, R: 'static> Join<L, R> {
             .collect();
         let join = Arc::new(self);
         let validate = join.clone();
+        let describe = join.clone();
         Query::new(
             tables,
+            move |layout| {
+                let mut descriptor = Encoding::new(b"vitreon.migration.join.v1");
+                descriptor.raw(&describe.left.migration_fingerprint(layout)?);
+                descriptor.raw(&describe.right.migration_fingerprint(layout)?);
+                descriptor.raw(&describe.on.migration_fingerprint()?);
+                descriptor.tag(u8::from(only_left.is_some()));
+                descriptor.tag(u8::from(only_right.is_some()));
+                Some(descriptor.digest())
+            },
             move |params| {
                 validate.left.validate(params)?;
                 validate.right.validate(params)?;

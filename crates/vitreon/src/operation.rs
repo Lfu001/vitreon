@@ -96,6 +96,9 @@ pub(crate) mod sealed {
     pub trait Operation: Send + Sync + 'static {
         fn tables(&self) -> Vec<TypeId>;
         fn validate(&self, params: TypeId) -> Result<(), PrepareError>;
+        fn migration_fingerprint(&self, _: &crate::persistent::Layout) -> Option<[u8; 32]> {
+            None
+        }
     }
 
     pub trait Read<R>: Operation {

@@ -13,6 +13,7 @@ use crate::{
 trait ErasedScalar: Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn persistent_value(&self) -> Value;
+    fn persistent_type(&self) -> persistent_scalar::ScalarType;
     fn equals(&self, other: &dyn ErasedScalar) -> bool;
     fn hash(&self, state: &mut dyn Hasher);
     fn is_null(&self) -> bool;
@@ -25,6 +26,10 @@ impl<V: ScalarValue> ErasedScalar for V {
 
     fn persistent_value(&self) -> Value {
         persistent_scalar::encode(self)
+    }
+
+    fn persistent_type(&self) -> persistent_scalar::ScalarType {
+        persistent_scalar::scalar_type::<V>()
     }
 
     fn equals(&self, other: &dyn ErasedScalar) -> bool {
@@ -53,6 +58,10 @@ impl EncodedScalar {
 
     pub(crate) fn persistent_value(&self) -> Value {
         self.0.persistent_value()
+    }
+
+    pub(crate) fn persistent_type(&self) -> persistent_scalar::ScalarType {
+        self.0.persistent_type()
     }
 
     pub(crate) fn get<V: ScalarValue>(&self) -> &V {

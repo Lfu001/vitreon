@@ -133,6 +133,7 @@ pub struct Order<T> {
     pub(crate) key: Box<Key>,
     pub(crate) compare: Box<Compare>,
     row: Invariant<T>,
+    pub(crate) fingerprint: Option<[u8; 32]>,
 }
 
 impl<T> Order<T> {
@@ -238,8 +239,60 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         }
     }
 
-    fn describe(self, operation: &'static str, operands: &[Option<Fingerprints>]) -> Self {
+    pub(crate) fn describe(
+        self,
+        operation: &'static str,
+        operands: &[Option<Fingerprints>],
+    ) -> Self {
         self.describe_with(operation, operands, (), CheckArgument::None)
+    }
+
+    pub(crate) fn describe_projection(
+        self,
+        operation: &'static str,
+        digest: Option<[u8; 32]>,
+    ) -> Self {
+        match digest {
+            Some(digest) => {
+                self.describe_with(operation, &[], digest, CheckArgument::Projection(digest))
+            }
+            None => self,
+        }
+    }
+
+    pub(crate) fn migration_fingerprint(&self) -> Option<[u8; 32]> {
+        CheckProgram::new(&self.fingerprints.as_ref()?.logical).fingerprint()
+    }
+
+    pub(crate) fn constrained_key_columns(&self) -> Vec<&str> {
+        fn collect<'a>(node: &'a SchemaExpression, names: &mut Vec<&'a str>) {
+            match (node.operation, node.operands.as_slice()) {
+                ("predicate", [child]) => collect(child, names),
+                ("and", [left, right]) => {
+                    collect(left, names);
+                    collect(right, names);
+                }
+                ("eq", [left, right]) => {
+                    for (column, value) in [(left, right), (right, left)] {
+                        if let CheckArgument::Column(name) = &column.argument
+                            && matches!(
+                                value.argument,
+                                CheckArgument::Parameter(_) | CheckArgument::Literal(_)
+                            )
+                        {
+                            names.push(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut keys = Vec::new();
+        if let Some(fingerprints) = &self.fingerprints {
+            collect(&fingerprints.logical, &mut keys);
+        }
+        keys
     }
 
     fn describe_with(
@@ -413,8 +466,16 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
     }
 
     fn order(self, descending: bool, nulls: Nulls) -> Order<T> {
+        let fingerprint = self.migration_fingerprint().map(|expression| {
+            let mut order = crate::migration::Encoding::new(b"vitreon.migration.order.v1");
+            order.raw(&expression);
+            order.tag(u8::from(descending));
+            order.tag(u8::from(nulls == Nulls::Last));
+            order.digest()
+        });
         Order {
             layouts: self.layouts,
+            fingerprint,
             key: Box::new(move |row, params| Ok(Box::new((self.evaluate)(row, params)?))),
             row: PhantomData,
             compare: Box::new(move |a, b| {
@@ -593,7 +654,12 @@ impl<T: 'static, V: ScalarValue> IntoExpr<T, V> for V {
 
 impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
     fn from(param: Param<V>) -> Self {
-        Self::new(vec![param.params], move |_, p| Ok(param.get(p)))
+        Self::new(vec![param.params], move |_, p| Ok(param.get(p))).describe_with(
+            "parameter",
+            &[],
+            param.index,
+            CheckArgument::Parameter(param.index),
+        )
     }
 }
 

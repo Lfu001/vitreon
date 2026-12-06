@@ -463,6 +463,12 @@ fn expand_params(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
                 #slots { #(#initializers)* }
             }
 
+            fn __migration_fields() -> ::core::option::Option<::std::vec::Vec<#vitreon::StoredColumn>> {
+                ::core::option::Option::Some(::std::vec![#(
+                    #vitreon::StoredColumn::__new::<#param_types>(::core::stringify!(#names)),
+                )*])
+            }
+
             fn __encode_params(&self) -> ::core::result::Result<#vitreon::EncodedParams, #vitreon::BindError> {
                 ::core::result::Result::Ok(#vitreon::EncodedParams::Scalars(::std::vec![#(
                     #vitreon::EncodedScalar::new(::core::clone::Clone::clone(&self.#names)),

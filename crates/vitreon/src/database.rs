@@ -10,14 +10,19 @@ use std::{
 
 use crate::{
     BeginError, Column, CommitError, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, ForkError, MigrationError, ObjectId, OpenError, Operation, Params, Pipeline,
-    PrepareError, Prepared, RequestId, RequestStatus, RequestStatusError, RetryPolicy, ScalarValue,
-    Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError, Table, Target, Transaction,
-    concurrency::{Locks, Owner, RowId},
+    ExecutionError, ForkError, MigrationError, MigrationPlan, ObjectId, OpenError, Operation,
+    Params, Pipeline, PrepareError, Prepared, RequestId, RequestStatus, RequestStatusError,
+    RetryPolicy, ScalarValue, Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError, Table,
+    Target, Transaction,
+    concurrency::{Locks, Owner, RowId, WaitResult},
     persistent::{LookupPositions, Persistent, RequestLease, RowIdentities, StoredRows},
-    schema::Invariant,
+    schema::{Invariant, logical_name},
     target::Location,
 };
+
+mod migration;
+pub use migration::Admin;
+use migration::{SchemaAdmission, SchemaBinding};
 
 /// A database handle whose table set is defined by `S`.
 ///
@@ -43,6 +48,7 @@ use crate::{
 /// ```
 pub struct Database<S> {
     store: Arc<Store>,
+    view: Arc<Data>,
     read_only: bool,
     schema: Invariant<S>,
 }
@@ -51,6 +57,7 @@ impl<S: Schema> Clone for Database<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            view: self.view.clone(),
             read_only: self.read_only,
             schema: PhantomData,
         }
@@ -123,13 +130,11 @@ impl<S: Schema> Database<S> {
         target: &Target,
         previous: &SchemaHistory,
     ) -> Result<Self, MigrationError> {
-        if matches!(target.0, Location::Temporary(_)) {
-            return Err(MigrationError::Temporary);
-        }
-        let path = target.0.persistent_path(false).map_err(OpenError::from)?;
-        let (persistent, data, sequences) = Persistent::migrate::<S>(&path, previous)?;
-        let store = Arc::new(Store::new::<S>(data, Some(persistent), sequences));
-        Ok(Self::new(store, false))
+        let plan = MigrationPlan::from(previous).then::<S>()?;
+        let admin = Admin::open_for_migration(target, Some(previous))?;
+        let request = admin.request(&plan).await?;
+        admin.migrate(&plan, &request).await?;
+        Ok(admin.typed::<S>().await?)
     }
 
     /// The validated history point of this persistent database, if bound.
@@ -145,24 +150,26 @@ impl<S: Schema> Database<S> {
 
     /// The durable identity of table `T` in the bound schema history.
     pub fn table_id<T: Table>(&self) -> Option<ObjectId> {
-        self.store
-            .state
-            .lock()
-            .unwrap()
-            .persistent
-            .as_ref()?
-            .table_id(TypeId::of::<T>())
+        Some(
+            self.view
+                .binding
+                .as_ref()?
+                .layout
+                .history_table(TypeId::of::<T>())?
+                .id,
+        )
     }
 
     /// The durable identity of a typed column in the bound schema history.
     pub fn column_id<T: Table, V: ScalarValue>(&self, column: Column<T, V>) -> Option<ObjectId> {
-        self.store
-            .state
-            .lock()
-            .unwrap()
-            .persistent
+        self.view
+            .binding
             .as_ref()?
-            .column_id(TypeId::of::<T>(), column.name)
+            .layout
+            .history_table(TypeId::of::<T>())?
+            .columns
+            .get(logical_name(column.name))
+            .copied()
     }
 
     /// Read and verify all stored schema history records.
@@ -232,8 +239,10 @@ impl<S: Schema> Database<S> {
     }
 
     fn new(store: Arc<Store>, read_only: bool) -> Self {
+        let view = Arc::new(store.state.lock().unwrap().data.empty_view());
         Self {
             store,
+            view,
             read_only,
             schema: PhantomData,
         }
@@ -245,6 +254,16 @@ impl<S: Schema> Database<S> {
         pipeline: &Pipeline<S, P, O>,
     ) -> Result<Prepared<S, P, O>, PrepareError> {
         self.store.verify()?;
+        if !self
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .data
+            .same_schema(&self.view)
+        {
+            return Err(PrepareError::SchemaChanged);
+        }
         if !pipeline
             .operation
             .tables()
@@ -306,7 +325,7 @@ impl<S: Schema> Database<S> {
         retry_policy: RetryPolicy,
         request: Option<RequestId>,
     ) -> Result<Transaction<S>, BeginError> {
-        let (base, request) = self.store.begin(self.read_only, request)?;
+        let (base, request) = self.store.begin(&self.view, self.read_only, request)?;
         Ok(Transaction::new(
             self.store.clone(),
             base,
@@ -352,6 +371,8 @@ struct State {
     data: Arc<Data>,
     locks: Locks,
     persistent: Option<Persistent>,
+    migration: SchemaAdmission,
+    typed_layout: bool,
 }
 
 impl State {
@@ -382,12 +403,27 @@ impl Store {
         persistent: Option<Persistent>,
         sequences: HashMap<TypeId, i64>,
     ) -> Self {
+        Self::with_layout(TypeId::of::<S>(), data, persistent, sequences, true)
+    }
+
+    fn with_layout(
+        schema: TypeId,
+        mut data: Data,
+        persistent: Option<Persistent>,
+        sequences: HashMap<TypeId, i64>,
+        typed_layout: bool,
+    ) -> Self {
+        if let Some(persistent) = &persistent {
+            data.binding = SchemaBinding::initial(persistent.layout.clone());
+        }
         Self {
-            schema: TypeId::of::<S>(),
+            schema,
             state: Mutex::new(State {
                 data: Arc::new(data),
                 locks: Locks::default(),
                 persistent,
+                migration: SchemaAdmission::default(),
+                typed_layout,
             }),
             sequences: Mutex::new(sequences),
             identity: Arc::new(()),
@@ -396,10 +432,14 @@ impl Store {
 
     fn begin(
         self: &Arc<Self>,
+        view: &Data,
         read_only: bool,
         id: Option<RequestId>,
     ) -> Result<(Arc<Data>, Option<RequestLease>), BeginError> {
         self.with_stop_notification(|state| {
+            if !state.data.same_schema(view) {
+                return Err(BeginError::SchemaChanged);
+            }
             let request = match &mut state.persistent {
                 Some(persistent) if read_only => {
                     if id.is_some() {
@@ -412,7 +452,13 @@ impl Store {
                 None if id.is_some() => return Err(RequestStatusError::Temporary.into()),
                 None => None,
             };
-            Ok((state.data.clone(), request))
+            let data = match (&state.data.binding, &view.binding) {
+                (Some(current), Some(old)) if !Arc::ptr_eq(current, old) => {
+                    Arc::new(state.data.rebound(view))
+                }
+                _ => state.data.clone(),
+            };
+            Ok((data, request))
         })
     }
 
@@ -468,8 +514,14 @@ impl Store {
         result.and_then(|value| running.map(|()| value).map_err(E::from))
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<Data> {
-        self.state.lock().unwrap().data.clone()
+    pub(crate) fn snapshot(&self, previous: &Data) -> Arc<Data> {
+        let active = &self.state.lock().unwrap().data;
+        match (&active.binding, &previous.binding) {
+            (Some(current), Some(old)) if !Arc::ptr_eq(current, old) => {
+                Arc::new(active.rebound(previous))
+            }
+            _ => active.clone(),
+        }
     }
 
     pub(crate) async fn admit(
@@ -488,15 +540,21 @@ impl Store {
             let mut retired = None;
             let mut state = self.state.lock().unwrap();
             state.check_running().map_err(ExecutionError::from)?;
+            let migration = state.migration.owner();
             match state.locks.check(
                 owner,
                 requested.into_iter().flatten().chain(touched),
+                migration,
                 &waker,
                 &mut retired,
             ) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(false) => Poll::Ready(Ok(Admission::Deadlock)),
-                Poll::Ready(true) => {
+                Poll::Ready(WaitResult::AbortMigration) => {
+                    state.migration.abort_deadlock();
+                    Poll::Pending
+                }
+                Poll::Ready(WaitResult::Deadlock) => Poll::Ready(Ok(Admission::Deadlock)),
+                Poll::Ready(WaitResult::Granted) => {
                     if (requested.is_some() || retired.is_some()) && !state.data.matches(base, deps)
                     {
                         return Poll::Ready(Ok(Admission::Stale));
@@ -529,13 +587,18 @@ impl Store {
             state.check_running().map_err(|error| {
                 CommitError::NotCommitted(ExecutionError::Storage(error).into())
             })?;
+            let migration = state.migration.owner();
             match state
                 .locks
-                .check(owner, touched.iter(), &waker, &mut retired)
+                .check(owner, touched.iter(), migration, &waker, &mut retired)
             {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(false) => Poll::Ready(Ok(Admission::Deadlock)),
-                Poll::Ready(true) => {
+                Poll::Ready(WaitResult::AbortMigration) => {
+                    state.migration.abort_deadlock();
+                    Poll::Pending
+                }
+                Poll::Ready(WaitResult::Deadlock) => Poll::Ready(Ok(Admission::Deadlock)),
+                Poll::Ready(WaitResult::Granted) => {
                     if !state.data.matches(base, deps) {
                         return Poll::Ready(Ok(Admission::Stale));
                     }
@@ -560,6 +623,7 @@ impl Store {
         let (_retired, ready, stopped) = {
             let mut state = self.state.lock().unwrap();
             let stopped = state.stopped_waiters();
+            state.migration.release(owner);
             let (retired, ready) = state.locks.release(owner);
             (retired, ready, stopped)
         };
@@ -568,9 +632,17 @@ impl Store {
         }
     }
 
-    pub(crate) fn reserve_identity(&self, table: TypeId) -> Result<i64, ExecutionError> {
+    pub(crate) fn reserve_identity(
+        &self,
+        view: &Data,
+        table: TypeId,
+    ) -> Result<i64, ExecutionError> {
         let mut state = self.state.lock().unwrap();
         state.check_running()?;
+        let table = state
+            .data
+            .active_table(view, table)
+            .ok_or(ExecutionError::SchemaChanged)?;
         let mut sequences = self.sequences.lock().unwrap();
         let sequence = sequences.entry(table).or_default();
         let next = sequence
@@ -588,12 +660,32 @@ impl Store {
 pub(crate) struct Data {
     pub(crate) constraints: Arc<Constraints>,
     pub(crate) tables: HashMap<TypeId, Arc<TableData>>,
+    pub(crate) binding: Option<Arc<SchemaBinding>>,
 }
 
 impl Data {
     pub(crate) fn new(constraints: Constraints) -> Self {
         Self {
             constraints: Arc::new(constraints),
+            tables: HashMap::new(),
+            binding: None,
+        }
+    }
+
+    fn same_schema(&self, previous: &Self) -> bool {
+        let point = |data: &Self| {
+            data.binding
+                .as_ref()
+                .and_then(|binding| binding.layout.history)
+                .map(SchemaHistory::point)
+        };
+        point(self) == point(previous)
+    }
+
+    fn empty_view(&self) -> Self {
+        Self {
+            constraints: self.constraints.clone(),
+            binding: self.binding.clone(),
             tables: HashMap::new(),
         }
     }
@@ -612,6 +704,7 @@ impl Data {
         Ok(Self {
             constraints: self.constraints.clone(),
             tables,
+            binding: None,
         })
     }
 
@@ -624,11 +717,19 @@ impl Data {
     }
 
     fn matches(&self, base: &Self, deps: &HashSet<TypeId>) -> bool {
-        deps.iter().all(|table| self.same_table(base, table))
+        deps.iter().all(|&table| {
+            self.active_table(base, table).is_some_and(|active| {
+                Self::same_rows(self.tables.get(&active), base.tables.get(&table))
+            })
+        })
     }
 
     fn same_table(&self, other: &Self, table: &TypeId) -> bool {
-        match (self.tables.get(table), other.tables.get(table)) {
+        Self::same_rows(self.tables.get(table), other.tables.get(table))
+    }
+
+    fn same_rows(a: Option<&Arc<TableData>>, b: Option<&Arc<TableData>>) -> bool {
+        match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(&a.version, &b.version),
             _ => false,
@@ -636,11 +737,61 @@ impl Data {
     }
 
     fn apply(&mut self, base: &Self, staged: &Self) {
-        for (table, rows) in &staged.tables {
-            if !base.same_table(staged, table) {
-                self.tables.insert(*table, rows.clone());
+        for (&table, rows) in &staged.tables {
+            if !base.same_table(staged, &table) {
+                let active = self
+                    .active_table(base, table)
+                    .expect("write dependencies are pinned");
+                let rows = Self::rebind_rows(rows, base, table, self, active);
+                self.tables.insert(active, rows);
             }
         }
+    }
+
+    fn active_table(&self, previous: &Self, table: TypeId) -> Option<TypeId> {
+        match (&self.binding, &previous.binding) {
+            (Some(active), Some(previous)) => active.resolve(previous, table),
+            _ => Some(table),
+        }
+    }
+
+    fn rebound(&self, view: &Self) -> Self {
+        let mut tables = HashMap::new();
+        for &table in view.binding.as_ref().expect("versioned view").tables.keys() {
+            if let Some(active) = self.active_table(view, table)
+                && let Some(rows) = self.tables.get(&active)
+            {
+                tables.insert(table, Self::rebind_rows(rows, self, active, view, table));
+            }
+        }
+        Self {
+            tables,
+            constraints: view.constraints.clone(),
+            binding: view.binding.clone(),
+        }
+    }
+
+    fn rebind_rows(
+        rows: &Arc<TableData>,
+        before: &Self,
+        source: TypeId,
+        after: &Self,
+        target: TypeId,
+    ) -> Arc<TableData> {
+        if source == target {
+            return rows.clone();
+        }
+        let source = before
+            .binding
+            .as_ref()
+            .expect("versioned source")
+            .runtime(source);
+        let target = after
+            .binding
+            .as_ref()
+            .expect("versioned destination")
+            .runtime(target);
+        Arc::new(rows.rebind(source, target))
     }
 
     pub(crate) fn rows<T: Table>(&self) -> Result<Cow<'_, [EvalRow]>, ExecutionError> {
@@ -719,6 +870,28 @@ impl Clone for TableData {
 }
 
 impl TableData {
+    fn rebind(&self, source: &crate::StoredTable, target: &crate::StoredTable) -> Self {
+        let rows = match &self.rows {
+            TableRows::Loaded(rows) => {
+                let order = target.column_order_from(source);
+                let rows = rows
+                    .iter()
+                    .map(|row| {
+                        let fields = row.get::<EncodedRow>();
+                        row.replacement(order.iter().map(|&index| fields[index].clone()).collect())
+                    })
+                    .collect();
+                TableRows::Loaded(rows)
+            }
+            TableRows::Stored(rows) => TableRows::Stored(rows.rebind(target.columns.clone())),
+        };
+        Self {
+            version: self.version.clone(),
+            rows,
+            indexes: Mutex::default(),
+        }
+    }
+
     pub(crate) fn loaded(rows: Vec<EvalRow>) -> Self {
         Self {
             rows: TableRows::Loaded(rows),

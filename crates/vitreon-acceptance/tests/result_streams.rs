@@ -521,6 +521,7 @@ fn eager_readback_keeps_the_original_borrow_and_error_enum() {
             | NonFiniteFloat
             | InexactResult
             | InvalidConversion
+            | SchemaChanged
             | Storage(_) => false,
         }
     }

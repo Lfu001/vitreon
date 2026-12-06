@@ -12,6 +12,8 @@ pub(crate) enum CheckArgument {
     None,
     Literal(Value),
     Column(String),
+    Parameter(usize),
+    Projection([u8; 32]),
 }
 
 pub(crate) struct SchemaExpression {
@@ -88,6 +90,8 @@ impl CheckProgram {
                 CheckArgument::None => {}
                 CheckArgument::Literal(value) => value.encode_history(&mut logical),
                 CheckArgument::Column(name) => logical.string(name),
+                CheckArgument::Parameter(index) => logical.u64(*index as u64),
+                CheckArgument::Projection(digest) => logical.raw(digest),
             }
             stack.push(logical.digest());
         }

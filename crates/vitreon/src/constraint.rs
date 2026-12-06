@@ -343,6 +343,21 @@ impl Constraints {
         Ok(())
     }
 
+    pub(crate) fn write_dependencies(&self, table: TypeId) -> impl Iterator<Item = TypeId> {
+        self.0.iter().filter_map(move |constraint| {
+            let Kind::Foreign { target, .. } = &constraint.kind else {
+                return None;
+            };
+            if constraint.local.table == table {
+                Some(target.table)
+            } else if target.table == table {
+                Some(constraint.local.table)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn validate_all(&self, data: &Data) -> Result<(), ExecutionError> {
         for constraint in &self.0 {
             (constraint.validate)(data)?;

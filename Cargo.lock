@@ -547,6 +547,7 @@ name = "vitreon"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "futures",
  "getrandom",
  "num-bigint",
  "num-traits",

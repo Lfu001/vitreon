@@ -6,7 +6,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{HistoryError, HistoryTable, LogicalSchema, ObjectId, SchemaHistory, SchemaPoint};
+use super::{
+    HistoryError, HistoryTable, LogicalSchema, ObjectId, SchemaHistory, SchemaPoint, TransformSpec,
+    transform_contract,
+};
 use crate::{Schema, persistent_scalar::Value};
 
 const LOCK_MAGIC: &[u8; 8] = b"VTSLOCK1";
@@ -24,6 +27,52 @@ struct Lock<'a> {
 }
 
 impl SchemaHistory {
+    pub(crate) fn read_points(
+        mut body: &[u8],
+        tip: SchemaPoint,
+    ) -> Result<Vec<SchemaPoint>, HistoryError> {
+        let mut points: Vec<SchemaPoint> = Vec::new();
+        while !body.is_empty() {
+            let record_len = read_size(&mut body)?;
+            let record = read(&mut body, record_len)?;
+            let mut fields = record;
+            let domain_len = read_size(&mut fields)?;
+            let domain = read(&mut fields, domain_len)?;
+            match points.last() {
+                None if domain == b"vitreon.schema.root.v1"
+                    && read(&mut fields, 16)? == tip.lineage => {}
+                Some(parent)
+                    if migration_domain(domain) && read(&mut fields, 32)? == parent.record => {}
+                _ => return Err(HistoryError::InvalidLock),
+            }
+            let version = u64::from_le_bytes(read(&mut fields, 8)?.try_into().unwrap());
+            if points.last().is_some_and(|point| point.version >= version) {
+                return Err(HistoryError::InvalidLock);
+            }
+            points.push(SchemaPoint {
+                lineage: tip.lineage,
+                version,
+                record: Sha256::digest(record).into(),
+            });
+            let count = read_size(&mut body)?;
+            read(
+                &mut body,
+                count.checked_mul(32).ok_or(HistoryError::InvalidLock)?,
+            )?;
+            let fills = read_size(&mut body)?;
+            read(&mut body, fills)?;
+            if read_size(&mut body)? != fills {
+                return Err(HistoryError::InvalidLock);
+            }
+            read(&mut body, 32)?;
+        }
+        if points.last() == Some(&tip) {
+            Ok(points)
+        } else {
+            Err(HistoryError::InvalidLock)
+        }
+    }
+
     /// Generate the first lock for a newly adopted history.
     ///
     /// Use [`Self::update_lock`] to extend an existing lock. Use this method
@@ -128,8 +177,7 @@ impl SchemaHistory {
             match last_record {
                 None if domain == b"vitreon.schema.root.v1"
                     && fields.starts_with(&self.point.lineage) => {}
-                Some(last)
-                    if domain == b"vitreon.schema.migration.v1" && fields.starts_with(&last) => {}
+                Some(last) if migration_domain(domain) && fields.starts_with(&last) => {}
                 _ => return Err(HistoryError::InvalidLock),
             }
             let id: [u8; 32] = Sha256::digest(record).into();
@@ -166,6 +214,39 @@ impl SchemaHistory {
     }
 
     pub(crate) fn migration_fills(&self) -> Result<BTreeMap<ObjectId, Value>, HistoryError> {
+        self.migration_data()
+            .map(|(fills, _)| fills.into_iter().collect())
+    }
+
+    pub(super) fn migration_transforms(
+        &self,
+        previous: &Self,
+    ) -> Result<Vec<TransformSpec>, HistoryError> {
+        let mut appended = self
+            .bytes
+            .get(previous.bytes.len()..)
+            .ok_or(HistoryError::InvalidLock)?;
+        let record_len = read_size(&mut appended)?;
+        let record = read(&mut appended, record_len)?;
+        let mut fields = record;
+        let domain_len = read_size(&mut fields)?;
+        let domain = read(&mut fields, domain_len)?;
+        let (_, transforms) = self.migration_data()?;
+        let valid = match domain {
+            b"vitreon.schema.migration.v1" => transforms.is_empty(),
+            b"vitreon.schema.migration.v2" => {
+                !transforms.is_empty() && record.ends_with(&transform_contract(&transforms))
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(transforms)
+        } else {
+            Err(HistoryError::InvalidLock)
+        }
+    }
+
+    fn migration_data(&self) -> Result<(Vec<(ObjectId, Value)>, Vec<TransformSpec>), HistoryError> {
         let end = self
             .bytes
             .len()
@@ -174,10 +255,20 @@ impl SchemaHistory {
         let mut size = &self.bytes[end..];
         let len = read_size(&mut size)?;
         let start = end.checked_sub(len).ok_or(HistoryError::InvalidLock)?;
-        let pairs: Vec<(ObjectId, Value)> = serde_json::from_slice(&self.bytes[start..end])
-            .map_err(|_| HistoryError::InvalidLock)?;
-        Ok(pairs.into_iter().collect())
+        let payload = &self.bytes[start..end];
+        if let Ok(fills) = serde_json::from_slice::<Vec<(ObjectId, Value)>>(payload) {
+            Ok((fills, Vec::new()))
+        } else {
+            serde_json::from_slice(payload).map_err(|_| HistoryError::InvalidLock)
+        }
     }
+}
+
+fn migration_domain(domain: &[u8]) -> bool {
+    matches!(
+        domain,
+        b"vitreon.schema.migration.v1" | b"vitreon.schema.migration.v2"
+    )
 }
 
 impl Lock<'_> {

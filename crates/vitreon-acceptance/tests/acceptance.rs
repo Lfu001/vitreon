@@ -2,6 +2,8 @@
 mod concurrency;
 #[path = "durability.rs"]
 mod durability;
+#[path = "online_migration.rs"]
+mod online_migration;
 #[path = "placement.rs"]
 mod placement;
 #[path = "relational.rs"]

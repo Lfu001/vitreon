@@ -16,6 +16,26 @@ pub(super) struct HistoryImage {
 }
 
 impl HistoryImage {
+    pub(super) fn point(self) -> SchemaPoint {
+        self.point
+    }
+
+    pub(super) fn points(self, reader: &SnapshotReader) -> Result<Vec<SchemaPoint>, StorageError> {
+        reader.validate_page_extent(HEADER_LEN, self.body_len)?;
+        reader.page(0, HEADER_LEN, *blake3::hash(&self.header()).as_bytes())?;
+        let bytes = reader.page(HEADER_LEN, self.body_len, self.body_hash)?;
+        if !bytes.ends_with(&self.descriptor) {
+            return Err(reader
+                .corruption("schema history lacks its descriptor commitment")
+                .into());
+        }
+        SchemaHistory::read_points(&bytes, self.point).map_err(|_| {
+            reader
+                .corruption("invalid schema history record chain")
+                .into()
+        })
+    }
+
     fn new(history: &SchemaHistory, revision: u64) -> Self {
         Self {
             point: history.point(),

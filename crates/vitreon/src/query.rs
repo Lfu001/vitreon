@@ -6,7 +6,9 @@ use crate::{
     concurrency::RowId,
     database::Data,
     expression::{SortValue, matches},
+    migration::Encoding,
     operation::sealed,
+    persistent::Layout,
     stream::{Cursor, ScanWork},
 };
 
@@ -27,6 +29,9 @@ pub trait Projection<T>: projection_sealed::Sealed<T> + Send + Sync + 'static {
     fn __layouts(&self) -> Vec<TypeId>;
 
     #[doc(hidden)]
+    fn __migration_fingerprint(&self) -> Option<[u8; 32]>;
+
+    #[doc(hidden)]
     fn __validate(&self, params: TypeId) -> Result<(), PrepareError> {
         crate::expression::validate_layouts(&self.__layouts(), params)
     }
@@ -43,6 +48,10 @@ impl<T: Table, V: ScalarValue> Projection<T> for Column<T, V> {
     fn __layouts(&self) -> Vec<TypeId> {
         Vec::new()
     }
+
+    fn __migration_fingerprint(&self) -> Option<[u8; 32]> {
+        Expr::from(*self).migration_fingerprint()
+    }
 }
 
 impl<T, V> projection_sealed::Sealed<T> for Expr<T, V> {}
@@ -55,6 +64,10 @@ impl<T: 'static, V: ScalarValue> Projection<T> for Expr<T, V> {
 
     fn __layouts(&self) -> Vec<TypeId> {
         self.layouts.clone()
+    }
+
+    fn __migration_fingerprint(&self) -> Option<[u8; 32]> {
+        self.migration_fingerprint()
     }
 }
 
@@ -74,6 +87,12 @@ macro_rules! tuple_projection {
                 $(layouts.extend(self.$index.__layouts());)+
                 layouts
             }
+
+            fn __migration_fingerprint(&self) -> Option<[u8; 32]> {
+                let mut descriptor = Encoding::new(b"vitreon.migration.tuple.v1");
+                $(descriptor.raw(&self.$index.__migration_fingerprint()?);)+
+                Some(descriptor.digest())
+            }
         }
     };
 }
@@ -86,6 +105,7 @@ tuple_projection!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
 
 type Validate = dyn Fn(TypeId) -> Result<(), PrepareError> + Send + Sync;
 type Open = dyn Fn() -> Cursor<EvalRow> + Send + Sync;
+type Fingerprint = dyn Fn(&Layout) -> Option<[u8; 32]> + Send + Sync;
 
 /// A typed row source before projection. Use it to filter, group, or join tables.
 pub struct Query<T> {
@@ -93,16 +113,19 @@ pub struct Query<T> {
     validate: Box<Validate>,
     open: Box<Open>,
     filters: Arc<Vec<Expr<T, Option<bool>>>>,
+    fingerprint: Box<Fingerprint>,
 }
 
 impl<T: 'static> Query<T> {
     pub(crate) fn new(
         tables: Vec<TypeId>,
+        fingerprint: impl Fn(&Layout) -> Option<[u8; 32]> + Send + Sync + 'static,
         validate: impl Fn(TypeId) -> Result<(), PrepareError> + Send + Sync + 'static,
         open: impl Fn() -> Cursor<EvalRow> + Send + Sync + 'static,
     ) -> Self {
         Self {
             tables,
+            fingerprint: Box::new(fingerprint),
             validate: Box::new(validate),
             open: Box::new(open),
             filters: Arc::new(Vec::new()),
@@ -116,6 +139,11 @@ impl<T: 'static> Query<T> {
     {
         Self::new(
             vec![TypeId::of::<T>()],
+            |layout| {
+                let mut descriptor = Encoding::new(b"vitreon.migration.table.v1");
+                descriptor.string(&layout.table(TypeId::of::<T>())?.definition.name);
+                Some(descriptor.digest())
+            },
             |_| Ok(()),
             || {
                 let mut next = 0;
@@ -146,6 +174,13 @@ impl<T: 'static> Query<T> {
     {
         Self::new(
             vec![TypeId::of::<T>()],
+            move |layout| {
+                let mut descriptor = Encoding::new(b"vitreon.migration.lookup.v1");
+                descriptor.string(&layout.table(TypeId::of::<T>())?.definition.name);
+                descriptor.raw(&Expr::from(column).migration_fingerprint()?);
+                descriptor.raw(&Expr::<T, V>::from(value).migration_fingerprint()?);
+                Some(descriptor.digest())
+            },
             move |layout| value.__validate_layout(layout),
             move || {
                 let mut next = 0;
@@ -212,6 +247,16 @@ impl<T: 'static> Query<T> {
             filter.validate(params)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        let mut descriptor = Encoding::new(b"vitreon.migration.query.v1");
+        descriptor.raw(&(self.fingerprint)(layout)?);
+        descriptor.u64(self.filters.len() as u64);
+        for filter in self.filters.iter() {
+            descriptor.raw(&filter.migration_fingerprint()?);
+        }
+        Some(descriptor.digest())
     }
 
     pub(crate) fn cursor(&self) -> Cursor<EvalRow> {
@@ -430,6 +475,7 @@ impl<T: 'static, R: Send + Sync + 'static> ReadOperation for Select<T, R> {
 }
 impl<T: 'static, R: Send + Sync + 'static> Operation for Select<T, R> {}
 
+#[allow(private_interfaces)]
 impl<T: 'static, R: Send + Sync + 'static> sealed::Operation for Select<T, R> {
     fn tables(&self) -> Vec<TypeId> {
         self.source.tables.clone()
@@ -442,6 +488,27 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Operation for Select<T, R> {
             term.validate(params)?;
         }
         Ok(())
+    }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        if self.lock_rows {
+            return None;
+        }
+        let mut descriptor = Encoding::new(b"vitreon.migration.select.v1");
+        descriptor.raw(&self.source.migration_fingerprint(layout)?);
+        descriptor.raw(&self.projection.__migration_fingerprint()?);
+        descriptor.u64(self.order.len() as u64);
+        for term in &self.order {
+            descriptor.raw(&term.fingerprint?);
+        }
+        descriptor.tag(u8::from(self.distinct.is_some()));
+        descriptor.u64(self.offset as u64);
+        descriptor.u64(if self.limit == usize::MAX {
+            u64::MAX
+        } else {
+            self.limit as u64
+        });
+        Some(descriptor.digest())
     }
 }
 
@@ -460,5 +527,9 @@ impl<T: 'static, V: ScalarValue> Projection<T> for Param<V> {
 
     fn __layouts(&self) -> Vec<TypeId> {
         vec![self.params]
+    }
+
+    fn __migration_fingerprint(&self) -> Option<[u8; 32]> {
+        Expr::<T, V>::from(*self).migration_fingerprint()
     }
 }

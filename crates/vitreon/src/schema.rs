@@ -116,6 +116,16 @@ pub trait Params: Sized + Send + Sync + 'static {
     }
 
     #[doc(hidden)]
+    fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn __migration_batch_rows(&self) -> Option<usize> {
+        None
+    }
+
+    #[doc(hidden)]
     fn __encode_params(&self) -> Result<EncodedParams, BindError> {
         Err(BindError::MissingEncoding)
     }
@@ -125,6 +135,10 @@ impl Params for () {
     type Slots = ();
 
     fn __slots() -> Self::Slots {}
+
+    fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
+        Some(Vec::new())
+    }
 
     fn __encode_params(&self) -> Result<EncodedParams, BindError> {
         Ok(EncodedParams::Scalars(Vec::new()))
@@ -140,6 +154,10 @@ impl<V: ScalarValue> Params for V {
 
     fn __invalid_type() -> Option<&'static str> {
         (!V::__VALID_TYPE).then_some("value")
+    }
+
+    fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
+        Some(vec![crate::StoredColumn::__new::<V>("value")])
     }
 
     fn __encode_params(&self) -> Result<EncodedParams, BindError> {

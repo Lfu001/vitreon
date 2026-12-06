@@ -374,7 +374,7 @@ impl<S> Transaction<S> {
             });
         }
         self.retries_left -= 1;
-        self.base = self.store.snapshot();
+        self.base = self.store.snapshot(&self.base);
         self.attempt = Attempt::new(&self.base);
         Ok(())
     }
@@ -511,8 +511,10 @@ impl Attempt {
         identities: &mut HashMap<u64, i64>,
     ) -> Result<(), AttemptFailure> {
         for command in commands {
-            let mut identity = IdentitySlot {
+            execution.pin(&command.read_tables, false).await?;
+            let mut identity = IdentitySlot::Transaction {
                 store: execution.store,
+                view: execution.base,
                 command: command.id,
                 identities,
             };
@@ -526,6 +528,7 @@ impl Attempt {
                     continue;
                 }
                 Kind::Write(write) => {
+                    execution.pin(&command.write_tables, true).await?;
                     let result = write(&mut self.data, &mut self.access, &mut identity);
                     self.admit(execution, result).await?
                 }
@@ -536,6 +539,7 @@ impl Attempt {
                 } => {
                     let condition = self.read(predicate, execution).await?;
                     if condition {
+                        execution.pin(&command.write_tables, true).await?;
                         let result = write(&mut self.data, &mut self.access, &mut identity);
                         self.admit(execution, result).await?
                     } else {
@@ -544,6 +548,7 @@ impl Attempt {
                 }
                 Kind::Derived { source, write } => {
                     let params = self.read(source, execution).await?;
+                    execution.pin(&command.write_tables, true).await?;
                     let result = write(&params, &mut self.data, &mut self.access, &mut identity);
                     self.admit(execution, result).await?
                 }
@@ -606,18 +611,40 @@ impl Attempt {
     }
 }
 
-pub(crate) struct IdentitySlot<'a> {
-    store: &'a Store,
-    command: u64,
-    identities: &'a mut HashMap<u64, i64>,
+impl Execution<'_> {
+    async fn pin(&self, tables: &[TypeId], writing: bool) -> Result<(), AttemptFailure> {
+        self.store
+            .pin_schema(self.owner, self.base, tables, writing)
+            .await
+            .map_err(|error| AttemptFailure::Execution(error.into()))
+    }
+}
+
+pub(crate) enum IdentitySlot<'a> {
+    Transaction {
+        store: &'a Store,
+        view: &'a Data,
+        command: u64,
+        identities: &'a mut HashMap<u64, i64>,
+    },
+    Migration,
 }
 
 impl IdentitySlot<'_> {
     pub(crate) fn reserve(&mut self, table: TypeId) -> Result<i64, ExecutionError> {
-        match self.identities.entry(self.command) {
+        let Self::Transaction {
+            store,
+            view,
+            command,
+            identities,
+        } = self
+        else {
+            unreachable!("migration outputs cannot reserve generated identities");
+        };
+        match identities.entry(*command) {
             std::collections::hash_map::Entry::Occupied(value) => Ok(*value.get()),
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let value = self.store.reserve_identity(table)?;
+                let value = store.reserve_identity(view, table)?;
                 slot.insert(value);
                 Ok(value)
             }
@@ -699,6 +726,7 @@ impl<S> CommandEncoder<S> {
 
         let params = Arc::new(bound.params);
         let deferred = options.filter(|_| !locks_rows);
+        let tables = bound.operation.tables();
         let read: Read<Box<dyn StoredRead>, StreamError> = Box::new(move |data, access| {
             let rows = if let Some(options) = deferred {
                 access.dependencies.extend(bound.operation.tables());
@@ -717,10 +745,14 @@ impl<S> CommandEncoder<S> {
             Ok(Box::new(rows))
         });
         Ok(ReadTicket {
-            ticket: self.record(Kind::Read {
-                read,
-                deferred: deferred.is_some(),
-            })?,
+            ticket: self.record(
+                Kind::Read {
+                    read,
+                    deferred: deferred.is_some(),
+                },
+                tables,
+                Vec::new(),
+            )?,
             row: PhantomData,
         })
     }
@@ -733,13 +765,14 @@ impl<S> CommandEncoder<S> {
         bound: Bound<S, P, O>,
     ) -> Result<WriteTicket<O::Output>, RecordError> {
         self.check_write(&bound.database)?;
+        let tables = bound.operation.tables();
         let write = Box::new(
             move |data: &mut Data, access: &mut Access, identity: &mut IdentitySlot<'_>| {
                 execute_write(&*bound.operation, &bound.params, data, access, identity).map(boxed)
             },
         );
         Ok(WriteTicket {
-            ticket: self.record(Kind::Write(write))?,
+            ticket: self.record(Kind::Write(write), Vec::new(), tables)?,
             output: PhantomData,
         })
     }
@@ -767,6 +800,8 @@ impl<S> CommandEncoder<S> {
     {
         self.check_database(&condition.database)?;
         self.check_write(&bound.database)?;
+        let read_tables = condition.operation.tables();
+        let write_tables = bound.operation.tables();
         let predicate = Box::new(move |data: &Data, access: &mut Access| {
             let rows = execute_read(&*condition.operation, &condition.params, data, access)?;
             Ok(rows.into_iter().any(|row| row.__into_truth() == Some(true)))
@@ -783,7 +818,7 @@ impl<S> CommandEncoder<S> {
             skipped: || boxed(None::<O::Output>),
         };
         Ok(WriteTicket {
-            ticket: self.record(command)?,
+            ticket: self.record(command, read_tables, write_tables)?,
             output: PhantomData,
         })
     }
@@ -810,6 +845,8 @@ impl<S> CommandEncoder<S> {
     {
         self.check_database(&source.database)?;
         self.check_write(&write.database)?;
+        let read_tables = source.operation.tables();
+        let write_tables = write.operation.tables();
         let source = Box::new(move |data: &Data, access: &mut Access| {
             let mut rows = execute_read(&*source.operation, &source.params, data, access)?;
             if rows.len() != 1 {
@@ -828,7 +865,7 @@ impl<S> CommandEncoder<S> {
             },
         );
         Ok(WriteTicket {
-            ticket: self.record(Kind::Derived { source, write })?,
+            ticket: self.record(Kind::Derived { source, write }, read_tables, write_tables)?,
             output: PhantomData,
         })
     }
@@ -857,13 +894,23 @@ impl<S> CommandEncoder<S> {
         Ok(())
     }
 
-    fn record(&mut self, kind: Kind) -> Result<Ticket, RecordError> {
+    fn record(
+        &mut self,
+        kind: Kind,
+        read_tables: Vec<TypeId>,
+        write_tables: Vec<TypeId>,
+    ) -> Result<Ticket, RecordError> {
         let id = self
             .context
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| RecordError::TooManyCommands)?;
-        self.recorded.push(Command { id, kind });
+        self.recorded.push(Command {
+            id,
+            kind,
+            read_tables,
+            write_tables,
+        });
         Ok(Ticket {
             id,
             context: self.context.clone(),
@@ -958,6 +1005,8 @@ enum Kind {
 struct Command {
     id: u64,
     kind: Kind,
+    read_tables: Vec<TypeId>,
+    write_tables: Vec<TypeId>,
 }
 
 struct Ticket {

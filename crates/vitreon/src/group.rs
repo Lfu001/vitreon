@@ -2,7 +2,7 @@ use std::{any::TypeId, collections::HashMap, hash::Hash, marker::PhantomData, sy
 
 use crate::{
     EncodedParams, EvalRow, ExecutionError, Expr, Number, Numeric, Predicate, Projection, Query,
-    ScalarValue, Select, numeric::Sum, schema::Invariant,
+    ScalarValue, Select, migration::Encoding, numeric::Sum, schema::Invariant,
 };
 
 /// A group of rows with the same key, or the sole group of an unkeyed aggregate.
@@ -35,12 +35,16 @@ impl<T: 'static, K: Clone + Send + Sync + 'static> Projection<Group<T, K>> for G
     fn __layouts(&self) -> Vec<TypeId> {
         Vec::new()
     }
+
+    fn __migration_fingerprint(&self) -> Option<[u8; 32]> {
+        Some(Encoding::new(b"vitreon.migration.group.keys.v1").digest())
+    }
 }
 
 impl<T: 'static, K: ScalarValue> Group<T, K> {
     /// Read a scalar group key, including a NULL key.
     pub fn key() -> Expr<Self, K> {
-        Expr::new(Vec::new(), |row, _| Ok(row.get::<Self>().key.clone()))
+        Expr::new(Vec::new(), |row, _| Ok(row.get::<Self>().key.clone())).describe("group-key", &[])
     }
 }
 
@@ -55,10 +59,12 @@ impl<T: 'static, K: 'static> Group<T, K> {
         Expr::new(Vec::new(), |row, _| {
             i64::try_from(row.get::<Self>().rows.len()).map_err(|_| ExecutionError::IntegerOverflow)
         })
+        .describe("group-count-all", &[])
     }
 
     /// Count rows for which the expression is non-NULL.
     pub fn count<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, i64> {
+        let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
             let mut count = 0_u64;
@@ -69,12 +75,13 @@ impl<T: 'static, K: 'static> Group<T, K> {
             }
             i64::try_from(count).map_err(|_| ExecutionError::IntegerOverflow)
         })
+        .describe_projection("group-count", fingerprint)
     }
 
     /// Sum non-NULL values. An empty or all-NULL input produces NULL.
     /// The sum must be representable exactly in the output type.
     pub fn sum<V: Number>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
-        Self::numeric(value, |sum, _| sum.finish())
+        Self::numeric("group-sum", value, |sum, _| sum.finish())
     }
 
     /// Average non-NULL values. An empty or all-NULL input produces NULL.
@@ -84,13 +91,15 @@ impl<T: 'static, K: 'static> Group<T, K> {
     pub fn avg<V: Number>(
         value: impl Projection<T, Row = V>,
     ) -> Expr<Self, Option<<V::Value as Numeric>::Average>> {
-        Self::numeric(value, Sum::average)
+        Self::numeric("group-average", value, Sum::average)
     }
 
     fn numeric<V: Number, N: Numeric>(
+        kind: &'static str,
         value: impl Projection<T, Row = V>,
         finish: fn(Sum, u64) -> Result<Option<N>, ExecutionError>,
     ) -> Expr<Self, Option<N>> {
+        let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
             let mut sum = Sum::new();
@@ -103,22 +112,25 @@ impl<T: 'static, K: 'static> Group<T, K> {
             }
             finish(sum, count)
         })
+        .describe_projection(kind, fingerprint)
     }
 
     /// Find the least non-NULL value, returning NULL if none exists.
     pub fn min<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
-        Self::extreme(value, Ord::min)
+        Self::extreme("group-min", value, Ord::min)
     }
 
     /// Find the greatest non-NULL value, returning NULL if none exists.
     pub fn max<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
-        Self::extreme(value, Ord::max)
+        Self::extreme("group-max", value, Ord::max)
     }
 
     fn extreme<V: ScalarValue>(
+        kind: &'static str,
         value: impl Projection<T, Row = V>,
         pick: fn(V::Value, V::Value) -> V::Value,
     ) -> Expr<Self, Option<V::Value>> {
+        let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
             let mut result = None;
@@ -132,6 +144,7 @@ impl<T: 'static, K: 'static> Group<T, K> {
             }
             Ok(result)
         })
+        .describe_projection(kind, fingerprint)
     }
 }
 
@@ -161,8 +174,16 @@ impl<T: 'static> Query<T> {
         let validate = input.clone();
         let key = Arc::new(key);
         let validate_key = key.clone();
+        let describe = input.clone();
+        let describe_key = key.clone();
         Grouped(Query::new(
             input.tables.clone(),
+            move |layout| {
+                let mut descriptor = Encoding::new(b"vitreon.migration.group-by.v1");
+                descriptor.raw(&describe.migration_fingerprint(layout)?);
+                descriptor.raw(&describe_key.__migration_fingerprint()?);
+                Some(descriptor.digest())
+            },
             move |params| {
                 validate.validate(params)?;
                 validate_key.__validate(params)
@@ -206,8 +227,14 @@ impl<T: 'static> Query<T> {
     pub fn aggregate(self) -> Grouped<T, ()> {
         let input = Arc::new(self);
         let validate = input.clone();
+        let describe = input.clone();
         Grouped(Query::new(
             input.tables.clone(),
+            move |layout| {
+                let mut descriptor = Encoding::new(b"vitreon.migration.aggregate.v1");
+                descriptor.raw(&describe.migration_fingerprint(layout)?);
+                Some(descriptor.digest())
+            },
             move |params| validate.validate(params),
             move || {
                 let mut input = input.cursor();

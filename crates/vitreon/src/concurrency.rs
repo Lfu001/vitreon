@@ -63,6 +63,12 @@ impl Drop for Lease {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Owner(usize);
 
+pub(crate) enum WaitResult {
+    Granted,
+    Deadlock,
+    AbortMigration,
+}
+
 struct Wait {
     blockers: HashSet<Owner>,
     waker: Arc<Waker>,
@@ -80,30 +86,54 @@ impl Locks {
         &mut self,
         owner: Owner,
         rows: impl Iterator<Item = &'a RowId>,
+        migration: Option<Owner>,
         waker: &Arc<Waker>,
         retired: &mut Option<Arc<Waker>>,
-    ) -> Poll<bool> {
+    ) -> Poll<WaitResult> {
         let blockers: HashSet<_> = rows
             .filter_map(|row| self.rows.get(row).copied())
             .filter(|blocker| *blocker != owner)
             .collect();
+        self.check_blockers(owner, blockers, migration, waker, retired)
+    }
+
+    pub(crate) fn check_blockers(
+        &mut self,
+        owner: Owner,
+        blockers: HashSet<Owner>,
+        migration: Option<Owner>,
+        waker: &Arc<Waker>,
+        retired: &mut Option<Arc<Waker>>,
+    ) -> Poll<WaitResult> {
         if blockers.is_empty() {
             *retired = self.waits.remove(&owner).map(|wait| wait.waker);
-            return Poll::Ready(true);
+            return Poll::Ready(WaitResult::Granted);
         }
 
-        let mut upstream: Vec<_> = blockers.iter().copied().collect();
-        let mut visited = HashSet::new();
-        while let Some(blocker) = upstream.pop() {
-            if blocker == owner {
+        if self.reaches(blockers.iter().copied().collect(), owner) {
+            let abort_migration = migration.is_some_and(|migration| {
+                migration != owner
+                    && self.reaches(blockers.iter().copied().collect(), migration)
+                    && self.reaches(vec![migration], owner)
+            });
+            if abort_migration {
+                // The migration will release its gate and wake this waiter.
+                self.waits.remove(&migration.unwrap());
+            } else {
                 *retired = self.waits.remove(&owner).map(|wait| wait.waker);
-                return Poll::Ready(false);
+                return Poll::Ready(WaitResult::Deadlock);
             }
-            if visited.insert(blocker)
-                && let Some(wait) = self.waits.get(&blocker)
-            {
-                upstream.extend(wait.blockers.iter().copied());
-            }
+            *retired = self
+                .waits
+                .insert(
+                    owner,
+                    Wait {
+                        blockers,
+                        waker: waker.clone(),
+                    },
+                )
+                .map(|wait| wait.waker);
+            return Poll::Ready(WaitResult::AbortMigration);
         }
 
         *retired = self
@@ -117,6 +147,21 @@ impl Locks {
             )
             .map(|wait| wait.waker);
         Poll::Pending
+    }
+
+    fn reaches(&self, mut upstream: Vec<Owner>, target: Owner) -> bool {
+        let mut visited = HashSet::new();
+        while let Some(blocker) = upstream.pop() {
+            if blocker == target {
+                return true;
+            }
+            if visited.insert(blocker)
+                && let Some(wait) = self.waits.get(&blocker)
+            {
+                upstream.extend(wait.blockers.iter().copied());
+            }
+        }
+        false
     }
 
     pub(crate) fn hold(&mut self, owner: Owner, rows: &HashSet<RowId>) {

@@ -92,12 +92,45 @@ impl From<TargetError> for OpenError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MigrationError {
-    /// The target must contain an exclusively available persistent database.
+    /// The target must contain a persistent database.
     #[error("schema migration requires a persistent target")]
     Temporary,
     /// The destination is not a strict append-only extension of the source history.
     #[error("the destination history does not extend the source history")]
     HistoryMismatch,
+    /// The request token names another database or history interval.
+    #[error("the migration request does not match this database and history interval")]
+    RequestMismatch,
+    /// The administrative handle has read-only access.
+    #[error("schema migration requires a read-write handle")]
+    ReadOnly,
+    /// The deadline for acquiring the migration gate and draining existing users expired.
+    #[error("timed out waiting for migration admission")]
+    WaitTimeout,
+    /// The migration was canceled to let an existing transaction proceed.
+    #[error("migration admission would cause a deadlock")]
+    Deadlock,
+    /// The migration was canceled before publication began.
+    #[error("migration canceled before publication")]
+    Canceled,
+    /// The migration worker could not be started.
+    #[error("failed to start the migration worker: {0}")]
+    Worker(#[source] io::Error),
+    /// The migration worker ended unexpectedly. Check the saved request.
+    #[error("the migration worker stopped without a result")]
+    WorkerStopped,
+    /// The runtime callbacks do not exactly match the declared history.
+    #[error("migration callback registrations do not match the verified history")]
+    TransformRegistration,
+    /// A callback or its input or output failed before publication.
+    #[error("migration transform {name} failed: {error}")]
+    Transform {
+        /// The registered transform name.
+        name: String,
+        /// The failure that discarded the staged changes.
+        #[source]
+        error: crate::TransformError,
+    },
     /// The predecessor database could not be opened and verified.
     #[error(transparent)]
     Source(#[from] OpenError),
@@ -110,7 +143,7 @@ pub enum MigrationError {
     /// A durable migration could not be verified or published.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// Publication may have completed. Check which schema opens after recovery.
+    /// Publication may have completed. Check the saved request after recovery.
     #[error("the schema migration outcome is unknown: {0}")]
     OutcomeUnknown(#[source] StorageError),
 }
@@ -274,6 +307,9 @@ pub enum RequestStatusError {
 /// Failure to prepare a pipeline for a database.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PrepareError {
+    /// A migration changed the complete schema expected by this handle.
+    #[error("the database schema changed after this handle was opened")]
+    SchemaChanged,
     /// The persistent store is unavailable.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -324,6 +360,9 @@ pub struct BatchLimitError {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BeginError {
+    /// A migration changed the complete schema expected by this handle.
+    #[error("the database schema changed after this handle was opened")]
+    SchemaChanged,
     /// The request cannot be checked against this database.
     #[error(transparent)]
     Request(#[from] RequestStatusError),
@@ -358,6 +397,9 @@ pub enum RecordError {
 /// A failure while executing an operation.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ExecutionError {
+    /// A table's schema changed after the transaction began.
+    #[error("a table's schema changed after the transaction began")]
+    SchemaChanged,
     /// The persistent database can no longer serve this operation.
     #[error(transparent)]
     Storage(#[from] StorageError),

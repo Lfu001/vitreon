@@ -7,8 +7,15 @@ use std::{
 use crate::{
     BatchLimitError, BindError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow,
     ExecutionError, Expr, IntoExpr, Operation, Param, ParamLayout, Params, Predicate, PrepareError,
-    ScalarValue, Table, WriteOperation, concurrency::RowId, database::Data, expression::matches,
-    operation::sealed, schema::Invariant, transaction::IdentitySlot,
+    ScalarValue, Table, WriteOperation,
+    concurrency::RowId,
+    database::Data,
+    expression::matches,
+    migration::Encoding,
+    operation::sealed,
+    persistent::Layout,
+    schema::{Invariant, logical_name},
+    transaction::IdentitySlot,
 };
 
 /// An insert or primary-key upsert awaiting its typed input mapping.
@@ -111,6 +118,14 @@ impl<T: Table> Batch<T> {
 impl<T: Table> Params for Batch<T> {
     type Slots = ();
     fn __slots() -> Self::Slots {}
+
+    fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
+        T::__persistent_columns()
+    }
+
+    fn __migration_batch_rows(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
 
     fn __encode_params(&self) -> Result<EncodedParams, BindError> {
         let rows = self
@@ -307,6 +322,7 @@ impl<T: Table> sealed::Write<u64> for Insert<T> {
     }
 }
 
+#[allow(private_interfaces)]
 impl<T: Table> sealed::Operation for Insert<T> {
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
@@ -319,6 +335,25 @@ impl<T: Table> sealed::Operation for Insert<T> {
         } else {
             Err(PrepareError::ParameterLayoutMismatch)
         }
+    }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        let table = layout.table(TypeId::of::<T>())?;
+        let mut slots: Vec<_> = table
+            .columns
+            .iter()
+            .zip(&self.slots)
+            .map(|(column, &(_, index))| (column.name, index))
+            .collect();
+        slots.sort_unstable_by_key(|&(name, _)| name);
+        let mut descriptor = Encoding::new(b"vitreon.migration.insert.v1");
+        descriptor.string(&table.definition.name);
+        descriptor.tag(u8::from(self.upsert));
+        for (name, index) in slots {
+            descriptor.string(name);
+            descriptor.u64(index as u64);
+        }
+        Some(descriptor.digest())
     }
 }
 
@@ -343,6 +378,7 @@ impl<T: Table> sealed::Write<u64> for BatchInsert<T> {
     }
 }
 
+#[allow(private_interfaces)]
 impl<T: Table> sealed::Operation for BatchInsert<T> {
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
@@ -354,6 +390,13 @@ impl<T: Table> sealed::Operation for BatchInsert<T> {
             return Err(PrepareError::ParameterLayoutMismatch);
         }
         Ok(())
+    }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        let mut descriptor = Encoding::new(b"vitreon.migration.batch.v1");
+        descriptor.string(&layout.table(TypeId::of::<T>())?.definition.name);
+        descriptor.tag(u8::from(self.upsert));
+        Some(descriptor.digest())
     }
 }
 
@@ -377,6 +420,8 @@ type Apply =
 struct Assignment {
     validate: Box<Validate>,
     apply: Box<Apply>,
+    name: &'static str,
+    fingerprint: Option<[u8; 32]>,
 }
 
 /// An update that contributes the number of matched rows as its output.
@@ -405,6 +450,8 @@ impl<T: Table> Update<T> {
         let value = value.into_expr();
         let for_validation = value.clone();
         self.assignments.push(Assignment {
+            name: logical_name(column.name),
+            fingerprint: value.migration_fingerprint(),
             validate: Box::new(move |params| for_validation.validate(params)),
             apply: Box::new(move |row, params, updated| {
                 column.set(updated, value.evaluate(row, params)?);
@@ -446,6 +493,7 @@ impl<T: Table> sealed::Write<u64> for Update<T> {
     }
 }
 
+#[allow(private_interfaces)]
 impl<T: Table> sealed::Operation for Update<T> {
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
@@ -461,6 +509,22 @@ impl<T: Table> sealed::Operation for Update<T> {
         self.assignments
             .iter()
             .try_for_each(|assignment| (assignment.validate)(params))
+    }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        let table = layout.table(TypeId::of::<T>())?;
+        if !has_unique_target(layout, table, &self.filters) {
+            return None;
+        }
+        let mut descriptor = Encoding::new(b"vitreon.migration.update.v1");
+        descriptor.string(&table.definition.name);
+        describe_filters(&mut descriptor, &self.filters)?;
+        descriptor.u64(self.assignments.len() as u64);
+        for assignment in &self.assignments {
+            descriptor.string(assignment.name);
+            descriptor.raw(&assignment.fingerprint?);
+        }
+        Some(descriptor.digest())
     }
 }
 
@@ -508,6 +572,7 @@ impl<T: Table> sealed::Write<u64> for Delete<T> {
     }
 }
 
+#[allow(private_interfaces)]
 impl<T: Table> sealed::Operation for Delete<T> {
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
@@ -518,6 +583,47 @@ impl<T: Table> sealed::Operation for Delete<T> {
             .iter()
             .try_for_each(|filter| filter.validate(params))
     }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        let table = layout.table(TypeId::of::<T>())?;
+        if !has_unique_target(layout, table, &self.filters) {
+            return None;
+        }
+        let mut descriptor = Encoding::new(b"vitreon.migration.delete.v1");
+        descriptor.string(&table.definition.name);
+        describe_filters(&mut descriptor, &self.filters)?;
+        Some(descriptor.digest())
+    }
+}
+
+fn has_unique_target<T: Table>(
+    layout: &Layout,
+    table: &crate::StoredTable,
+    filters: &[Expr<T, Option<bool>>],
+) -> bool {
+    let columns: HashSet<_> = filters
+        .iter()
+        .flat_map(Expr::constrained_key_columns)
+        .collect();
+    let included =
+        |key: &[String]| !key.is_empty() && key.iter().all(|name| columns.contains(name.as_str()));
+    included(&table.definition.logical().key)
+        || layout.definition.constraints.iter().any(|constraint| {
+            constraint.table == table.definition.name
+                && matches!(constraint.kind, crate::persistent::ConstraintKind::Unique)
+                && included(&constraint.columns)
+        })
+}
+
+fn describe_filters<T: Table>(
+    descriptor: &mut Encoding,
+    filters: &[Expr<T, Option<bool>>],
+) -> Option<()> {
+    descriptor.u64(filters.len() as u64);
+    for filter in filters {
+        descriptor.raw(&filter.migration_fingerprint()?);
+    }
+    Some(())
 }
 
 macro_rules! write_operation {

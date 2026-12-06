@@ -99,7 +99,7 @@ mod target;
 mod transaction;
 
 pub use constraint::{Constraints, Key};
-pub use database::Database;
+pub use database::{Admin, Database};
 pub use errors::*;
 pub use expression::{Column, ComparisonOperand, Expr, IntoExpr, Nulls, Order, Param};
 pub use group::{Group, GroupKey, Grouped};
@@ -107,8 +107,10 @@ pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
 #[doc(hidden)]
 pub use join::{Optional, Present};
 pub use migration::{
-    HistoricalColumn, HistoricalRow, HistoricalTable, HistoryError, Migration, ObjectId,
-    SchemaHistory, SchemaPoint,
+    HistoricalColumn, HistoricalRow, HistoricalTable, HistoryError, Migration, MigrationPlan,
+    MigrationRequest, MigrationStatus, ObjectId, SchemaHistory, SchemaPoint, Transform,
+    TransformBuilder, TransformContext, TransformError, TransformInput, TransformLimits,
+    TransformOutput, TransformRows,
 };
 #[doc(hidden)]
 pub use mutation::InsertSlots;
@@ -137,7 +139,7 @@ pub use vitreon_derive::{Params, Schema, Table};
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
 pub mod persistence_testing {
-    use crate::{Database, Schema};
+    use crate::{Database, MigrationPlan, Schema};
     use std::io;
 
     pub use vitreon_storage::FaultPoint;
@@ -156,5 +158,13 @@ pub mod persistence_testing {
         observer: impl FnMut(FaultPoint) -> io::Result<()> + Send + 'static,
     ) {
         database.observe_persistence(Box::new(observer));
+    }
+
+    /// Observe attempts to encode a migration image after capturing its live base.
+    pub fn observe_migration_encoding(
+        plan: &mut MigrationPlan,
+        observer: impl Fn() + Send + Sync + 'static,
+    ) {
+        plan.observe_encoding = Some(std::sync::Arc::new(observer));
     }
 }

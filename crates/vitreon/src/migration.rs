@@ -7,11 +7,20 @@ use std::{
 use serde::{Deserialize, Serialize};
 mod encoding;
 mod lock;
+mod plan;
 mod references;
+mod transform;
 
 pub(crate) use encoding::Encoding;
+pub(crate) use plan::MigrationStep;
+pub use plan::{MigrationPlan, MigrationRequest, MigrationStatus};
 use references::{ColumnSource, TableSource};
 pub use references::{HistoricalColumn, HistoricalTable};
+use transform::TransformSpec;
+pub use transform::{
+    Transform, TransformBuilder, TransformContext, TransformError, TransformInput, TransformLimits,
+    TransformOutput, TransformRows,
+};
 
 use crate::{
     Column, Expr, Predicate, ScalarValue, Schema, StoredTable, Table, Uuid,
@@ -88,6 +97,9 @@ pub enum HistoryError {
     /// An existing lock is absent from the start of the proposed history.
     #[error("the proposed history changes records fixed by the existing lock")]
     RewrittenHistory,
+    /// A transform registration is duplicated or binds a different execution schema.
+    #[error("a transform must have one registration at the declared schema point")]
+    TransformRegistration,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,7 +295,7 @@ impl SchemaHistory {
             let table = history.create_table(position, &definition)?;
             history.tables.insert(name, table);
         }
-        history.push_record(record, Vec::new());
+        history.push_record(record, Vec::new(), &[]);
         Ok(history)
     }
 
@@ -317,6 +329,48 @@ impl SchemaHistory {
         self.point.lineage == previous.point.lineage
             && self.parent == Some(previous.point.record)
             && self.bytes.starts_with(&previous.bytes)
+    }
+
+    pub(crate) fn changes_from(&self, previous: &Self, changed: &mut HashSet<ObjectId>) {
+        for (current, other) in [(self, previous), (previous, self)] {
+            for (name, table) in &current.tables {
+                let same = other.tables.get(name).is_some_and(|old| {
+                    table.id == old.id
+                        && table.columns == old.columns
+                        && current.logical.tables[name] == other.logical.tables[name]
+                });
+                if !same {
+                    changed.insert(table.id);
+                }
+            }
+            for constraint in &current.logical.constraints {
+                if !other.logical.constraints.contains(constraint) {
+                    changed.insert(current.tables[&constraint.table].id);
+                    if let ConstraintKind::Foreign { table, .. } = &constraint.kind {
+                        // A write to either end observes this constraint.
+                        changed.insert(current.tables[table].id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn include_constraint_dependencies(&self, affected: &mut HashSet<ObjectId>) {
+        loop {
+            let before = affected.len();
+            for constraint in &self.logical.constraints {
+                if let ConstraintKind::Foreign { table, .. } = &constraint.kind {
+                    let local = self.tables[&constraint.table].id;
+                    let remote = self.tables[table].id;
+                    if affected.contains(&local) || affected.contains(&remote) {
+                        affected.extend([local, remote]);
+                    }
+                }
+            }
+            if affected.len() == before {
+                break;
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -406,7 +460,12 @@ impl SchemaHistory {
         self.fingerprint() == digest
     }
 
-    fn push_record(&mut self, record: Encoding, fills: Vec<(ObjectId, Value)>) {
+    fn push_record(
+        &mut self,
+        record: Encoding,
+        fills: Vec<(ObjectId, Value)>,
+        transforms: &[TransformSpec],
+    ) {
         let length = (record.0.len() as u64).to_le_bytes();
         let creations = (self.created.len() as u64).to_le_bytes();
         let descriptor = self.fingerprint();
@@ -418,7 +477,12 @@ impl SchemaHistory {
         for id in self.created.drain(..) {
             bytes.extend(id.0);
         }
-        let fills = serde_json::to_vec(&fills).expect("migration fills are serializable");
+        let fills = if transforms.is_empty() {
+            serde_json::to_vec(&fills)
+        } else {
+            serde_json::to_vec(&(fills, transforms))
+        }
+        .expect("migration data bindings are serializable");
         let fill_len = (fills.len() as u64).to_le_bytes();
         bytes.extend(fill_len);
         bytes.extend(fills);
@@ -498,6 +562,7 @@ pub struct Migration {
     previous: SchemaHistory,
     version: u64,
     changes: Vec<Change>,
+    transforms: Vec<(TransformSpec, LogicalSchema)>,
 }
 
 /// The row of a historical CHECK declaration.
@@ -512,7 +577,21 @@ impl Migration {
             previous,
             version,
             changes: Vec::new(),
+            transforms: Vec::new(),
         }
+    }
+
+    /// Declare a registered transform to run after the version's schema changes.
+    ///
+    /// Multiple transforms run in declaration order. The stable key, contract,
+    /// and position are part of the append-only history. The function itself
+    /// is supplied when constructing a [`MigrationPlan`].
+    pub fn transform<S: Schema>(mut self, transform: &Transform<S>) -> Self {
+        self.transforms.push((
+            transform.registration.spec.clone(),
+            transform.logical.clone(),
+        ));
+        self
     }
 
     /// Rename a table from the predecessor schema, keeping its identity and rows.
@@ -747,6 +826,7 @@ impl Migration {
             mut previous,
             version,
             changes,
+            transforms,
         } = self;
         if version <= previous.point.version {
             return Err(HistoryError::VersionOrder);
@@ -755,7 +835,12 @@ impl Migration {
         // A newly created object is referred to by its creation position until
         // all operations have been encoded and the record ID is available.
         let mut working = Working::new(&previous, destination.as_ref(), &destination_bindings);
-        let mut record = Encoding::new(b"vitreon.schema.migration.v1");
+        let domain: &[u8] = if transforms.is_empty() {
+            b"vitreon.schema.migration.v1"
+        } else {
+            b"vitreon.schema.migration.v2"
+        };
+        let mut record = Encoding::new(domain);
         record.raw(&previous.point.record);
         record.u64(version);
         record.u64(changes.len() as u64);
@@ -771,6 +856,16 @@ impl Migration {
             || !logical.valid_constraints()
         {
             return Err(HistoryError::DestinationMismatch);
+        }
+        let mut keys = HashSet::new();
+        if transforms.iter().any(|(transform, schema)| {
+            schema != &logical || !keys.insert((&transform.name, transform.version))
+        }) {
+            return Err(HistoryError::TransformRegistration);
+        }
+        let transforms: Vec<_> = transforms.into_iter().map(|(spec, _)| spec).collect();
+        if !transforms.is_empty() {
+            record.raw(&transform_contract(&transforms));
         }
         let next_tables = working.tables;
         let record_id = record.digest();
@@ -796,9 +891,18 @@ impl Migration {
             }
             previous.tables.insert(name, HistoryTable { id, columns });
         }
-        previous.push_record(record, fills);
+        previous.push_record(record, fills, &transforms);
         Ok(previous)
     }
+}
+
+fn transform_contract(transforms: &[TransformSpec]) -> [u8; 32] {
+    let mut descriptor = Encoding::new(b"vitreon.migration.registry.v1");
+    descriptor.u64(transforms.len() as u64);
+    for transform in transforms {
+        transform.encode(&mut descriptor);
+    }
+    descriptor.digest()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

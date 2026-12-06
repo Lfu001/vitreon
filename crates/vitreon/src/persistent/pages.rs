@@ -132,6 +132,52 @@ impl ReceiptIndex {
     }
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct MigrationReceipts(Option<Page>);
+
+impl MigrationReceipts {
+    pub(super) fn write(bytes: &mut Vec<u8>, receipts: &[[u8; 32]]) -> Self {
+        let items: Vec<_> = receipts.iter().map(|&receipt| (receipt, ())).collect();
+        Self(write_tree(bytes, &items))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn contains(
+        &self,
+        reader: &SnapshotReader,
+        key: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        Ok(find::<_, ()>(reader, self.0, &key)?.is_some())
+    }
+
+    pub(super) fn entries(&self, reader: &SnapshotReader) -> Result<Vec<[u8; 32]>, StorageError> {
+        let mut nodes: Vec<_> = self.0.into_iter().collect();
+        let mut receipts = Vec::new();
+        while let Some(page) = nodes.pop() {
+            match page.read::<Node<[u8; 32], ()>>(reader)? {
+                Node::Leaf(entries) => receipts.extend(entries.into_iter().map(|(key, _)| key)),
+                Node::Branch(children) => {
+                    for (_, child) in children.into_iter().rev() {
+                        if child.offset >= page.offset {
+                            return Err(reader
+                                .corruption("migration receipt child does not precede its parent")
+                                .into());
+                        }
+                        nodes.push(child);
+                    }
+                }
+            }
+        }
+        if !receipts.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(reader.corruption("invalid migration receipt index").into());
+        }
+        Ok(receipts)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum RowIdentities {
     Ordinal(Arc<()>),
@@ -266,6 +312,13 @@ impl StoredRows {
 
     pub(crate) fn identities(&self) -> RowIdentities {
         self.identities.clone()
+    }
+
+    pub(crate) fn rebind(&self, columns: Arc<[StoredColumn]>) -> Self {
+        Self {
+            columns,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn len(&self) -> usize {

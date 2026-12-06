@@ -14,14 +14,15 @@ mod migration;
 mod pages;
 mod reservations;
 use history::HistoryImage;
+pub(crate) use migration::MigrationSnapshot;
 pub(crate) use pages::{LookupPositions, RowIdentities, StoredRows};
-use pages::{ReceiptIndex, TablePages};
+use pages::{MigrationReceipts, ReceiptIndex, TablePages};
 use reservations::Reservations;
 
 use crate::{
     BeginError, CommitError, Constraints, CreateError, EncodedScalar, ExecutionError, ForkError,
-    ObjectId, OpenError, RequestStatusError, Schema, SchemaError, SchemaHistory, SchemaPoint,
-    StorageError, Table,
+    OpenError, RequestStatusError, Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError,
+    Table,
     database::{Data, Store, TableData},
     expression::CheckProgram,
     migration::{HistoryTable, LogicalTable},
@@ -80,8 +81,8 @@ pub enum RequestStatus {
 
 #[doc(hidden)]
 pub struct StoredColumn {
-    name: &'static str,
-    scalar: ScalarType,
+    pub(crate) name: &'static str,
+    pub(crate) scalar: ScalarType,
     decode: fn(Value) -> Option<EncodedScalar>,
     disk_index: usize,
 }
@@ -102,7 +103,7 @@ impl StoredColumn {
 pub struct StoredTable {
     pub(crate) id: TypeId,
     pub(crate) definition: TableDefinition,
-    columns: Arc<[StoredColumn]>,
+    pub(crate) columns: Arc<[StoredColumn]>,
 }
 
 impl StoredTable {
@@ -149,6 +150,17 @@ impl StoredTable {
         for index in &mut self.definition.primary_key {
             *index = columns[*index].disk_index;
         }
+    }
+
+    pub(crate) fn column_order_from(&self, source: &Self) -> Vec<usize> {
+        let mut runtime = vec![0; source.columns.len()];
+        for (index, column) in source.columns.iter().enumerate() {
+            runtime[column.disk_index] = index;
+        }
+        self.columns
+            .iter()
+            .map(|column| runtime[column.disk_index])
+            .collect()
     }
 }
 
@@ -246,11 +258,15 @@ impl SchemaDefinition {
 pub(crate) struct Layout {
     pub(crate) tables: Vec<StoredTable>,
     pub(crate) definition: SchemaDefinition,
-    history: Option<&'static SchemaHistory>,
+    pub(crate) history: Option<&'static SchemaHistory>,
 }
 
 impl Layout {
-    fn new<S: Schema>(constraints: &Constraints) -> Result<Self, SchemaError> {
+    pub(crate) fn table(&self, id: TypeId) -> Option<&StoredTable> {
+        self.tables.iter().find(|table| table.id == id)
+    }
+
+    pub(crate) fn new<S: Schema>(constraints: &Constraints) -> Result<Self, SchemaError> {
         let history = S::__history();
         let mut layout = Self::unbound::<S>(constraints, history.is_some())?;
         if let Some(history) = history {
@@ -305,7 +321,7 @@ impl Layout {
         })
     }
 
-    fn history_table(&self, id: TypeId) -> Option<&HistoryTable> {
+    pub(crate) fn history_table(&self, id: TypeId) -> Option<&HistoryTable> {
         let history = self.history?;
         let table = self.tables.iter().find(|table| table.id == id)?;
         history.tables.get(&table.definition.name)
@@ -321,6 +337,8 @@ struct Catalog {
     history: Option<HistoryImage>,
     tables: Vec<TableCatalog>,
     receipts: ReceiptIndex,
+    #[serde(default, skip_serializing_if = "MigrationReceipts::is_empty")]
+    migrations: MigrationReceipts,
 }
 
 #[derive(Serialize)]
@@ -332,6 +350,8 @@ struct CatalogRef<'a> {
     history: Option<HistoryImage>,
     tables: Vec<TableCatalog>,
     receipts: ReceiptIndex,
+    #[serde(skip_serializing_if = "MigrationReceipts::is_empty")]
+    migrations: MigrationReceipts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,6 +370,7 @@ impl Catalog {
         sequences: &Sequences,
         receipts: &[[u8; 16]],
         revision: u64,
+        migrations: &[[u8; 32]],
     ) -> Result<(Vec<u8>, usize), ExecutionError> {
         let mut bytes = Vec::new();
         let history = layout
@@ -368,6 +389,7 @@ impl Catalog {
             });
         }
         let receipts = ReceiptIndex::write(&mut bytes, receipts);
+        let migrations = MigrationReceipts::write(&mut bytes, migrations);
         let offset = bytes.len();
         serde_json::to_writer(
             &mut bytes,
@@ -378,6 +400,7 @@ impl Catalog {
                 history,
                 tables,
                 receipts,
+                migrations,
             },
         )
         .expect("catalog values are serializable");
@@ -392,16 +415,20 @@ impl Catalog {
         path: &Path,
     ) -> Result<Self, OpenError> {
         let catalog = Self::decode(bytes, reader, path)?;
-        if catalog.schema != layout.definition {
+        catalog.check_layout(layout, reader)?;
+        Ok(catalog)
+    }
+
+    fn check_layout(&self, layout: &Layout, reader: &SnapshotReader) -> Result<(), OpenError> {
+        if self.schema != layout.definition {
             return Err(OpenError::SchemaMismatch);
         }
-        match (catalog.history, layout.history) {
+        match (self.history, layout.history) {
             (Some(image), Some(expected)) => image.validate(expected, reader)?,
             (None, None) => {}
             _ => return Err(OpenError::SchemaMismatch),
         }
-        catalog.validate_tables(reader)?;
-        Ok(catalog)
+        self.validate_tables(reader)
     }
 
     fn decode(bytes: &[u8], reader: &SnapshotReader, path: &Path) -> Result<Self, OpenError> {
@@ -453,18 +480,20 @@ impl Catalog {
         Data {
             constraints: previous.constraints.clone(),
             tables,
+            binding: previous.binding.clone(),
         }
     }
 }
 
 pub(crate) struct Persistent {
-    layout: Layout,
+    pub(crate) layout: Arc<Layout>,
     database: [u8; 16],
     generation: u64,
     storage: vitreon_storage::Store,
     active: HashSet<RequestId>,
     reader: SnapshotReader,
     receipts: ReceiptIndex,
+    migrations: MigrationReceipts,
     history_image: Option<HistoryImage>,
     reservations: Reservations,
     #[cfg(feature = "fault-injection")]
@@ -480,8 +509,9 @@ impl Persistent {
         let layout = Layout::new::<S>(&data.constraints)?;
         let database = random_id()?;
         let sequences = HashMap::new();
-        let (bytes, catalog_len) = Catalog::encode(database, &layout, &data, &sequences, &[], 0)
-            .map_err(|_| SchemaError::HistoryMismatch)?;
+        let (bytes, catalog_len) =
+            Catalog::encode(database, &layout, &data, &sequences, &[], 0, &[])
+                .map_err(|_| SchemaError::HistoryMismatch)?;
         let storage = vitreon_storage::Store::create_paged(path, &bytes, catalog_len)
             .map_err(create_error)?;
         Self::finish_create(storage, database, layout, data, &sequences)
@@ -512,6 +542,7 @@ impl Persistent {
         let database = random_id().map_err(CreateError::from)?;
         catalog.database = database;
         catalog.receipts = ReceiptIndex::default();
+        catalog.migrations = MigrationReceipts::default();
         if let Some(image) = &mut catalog.history {
             image.revision = 0;
         }
@@ -519,6 +550,7 @@ impl Persistent {
         let data = Data {
             constraints: data.constraints,
             tables: HashMap::new(),
+            binding: None,
         };
         let layout = Layout::new::<S>(&data.constraints).map_err(CreateError::from)?;
         let storage =
@@ -549,6 +581,7 @@ impl Persistent {
         let catalog: Catalog =
             serde_json::from_slice(&bytes).expect("fresh catalog was encoded by this library");
         let receipts = catalog.receipts;
+        let migrations = catalog.migrations;
         let history_image = catalog.history;
         let data = catalog.install(&layout, &reader, &data);
         Ok((
@@ -559,6 +592,7 @@ impl Persistent {
                 0,
                 reader,
                 receipts,
+                migrations,
                 history_image,
                 reservations,
             ),
@@ -577,18 +611,6 @@ impl Persistent {
 
     pub(crate) fn schema_point(&self) -> Option<SchemaPoint> {
         self.layout.history.map(SchemaHistory::point)
-    }
-
-    pub(crate) fn table_id(&self, table: TypeId) -> Option<ObjectId> {
-        self.layout.history_table(table).map(|table| table.id)
-    }
-
-    pub(crate) fn column_id(&self, table: TypeId, name: &str) -> Option<ObjectId> {
-        self.layout
-            .history_table(table)?
-            .columns
-            .get(logical_name(name))
-            .copied()
     }
 
     pub(crate) fn audit_history(&mut self) -> Result<bool, StorageError> {
@@ -623,6 +645,7 @@ impl Persistent {
             )?;
         let database = catalog.database;
         let receipts = catalog.receipts;
+        let migrations = catalog.migrations;
         let history_image = catalog.history;
         let data = catalog.install(&layout, &reader, &Data::new(constraints));
         let sequences = layout
@@ -638,6 +661,7 @@ impl Persistent {
             generation,
             reader,
             receipts,
+            migrations,
             history_image,
             reservations,
         );
@@ -651,16 +675,18 @@ impl Persistent {
         generation: u64,
         reader: SnapshotReader,
         receipts: ReceiptIndex,
+        migrations: MigrationReceipts,
         history_image: Option<HistoryImage>,
         reservations: Reservations,
     ) -> Self {
         Self {
-            layout,
+            layout: Arc::new(layout),
             database,
             storage,
             generation,
             reader,
             receipts,
+            migrations,
             history_image,
             reservations,
             active: HashSet::new(),
@@ -745,12 +771,14 @@ impl Persistent {
         data: &Data,
         sequences: &Sequences,
     ) -> Result<Data, CommitError> {
-        use vitreon_storage::{CommitError as Failure, Publication};
-
         let mut receipts = self.storage.receipt_ids().map_err(|error| {
             CommitError::NotCommitted(ExecutionError::Storage(error.into()).into())
         })?;
         receipts.push(id.storage_id().0.to_le_bytes());
+        let migrations = self
+            .migrations
+            .entries(&self.reader)
+            .map_err(|error| CommitError::NotCommitted(ExecutionError::from(error).into()))?;
         let revision = self.history_image.map_or(0, |image| image.revision);
         let (bytes, catalog_len) = Catalog::encode(
             self.database,
@@ -759,55 +787,67 @@ impl Persistent {
             sequences,
             &receipts,
             revision,
+            &migrations,
         )
         .map_err(|error| CommitError::NotCommitted(error.into()))?;
+        let (catalog, reader) = self
+            .publish_image(id, &bytes, catalog_len)
+            .map_err(|error| match error {
+                ImageError::Before(error) => {
+                    CommitError::NotCommitted(ExecutionError::from(error).into())
+                }
+                ImageError::Unknown(error) => CommitError::OutcomeUnknown(Box::new(error)),
+                ImageError::Duplicate => {
+                    CommitError::OutcomeUnknown(Box::new(BeginError::AlreadyCommitted))
+                }
+            })?;
+        Ok(catalog.install(&self.layout, &reader, data))
+    }
+
+    fn publish_image(
+        &mut self,
+        id: RequestId,
+        bytes: &[u8],
+        catalog_len: usize,
+    ) -> Result<(Catalog, SnapshotReader), ImageError> {
+        use vitreon_storage::{CommitError as Failure, Publication};
+
         #[cfg(feature = "fault-injection")]
         let result = if let Some(observer) = &mut self.observer {
             self.storage.commit_admitted_with_observer(
                 self.generation,
                 id.storage_id(),
-                &bytes,
+                bytes,
                 catalog_len,
                 observer,
             )
         } else {
             self.storage
-                .commit_admitted(self.generation, id.storage_id(), &bytes, catalog_len)
+                .commit_admitted(self.generation, id.storage_id(), bytes, catalog_len)
         };
         #[cfg(not(feature = "fault-injection"))]
         let result =
             self.storage
-                .commit_admitted(self.generation, id.storage_id(), &bytes, catalog_len);
+                .commit_admitted(self.generation, id.storage_id(), bytes, catalog_len);
         match result {
             Ok(Publication::Published { generation }) => {
-                let (bytes, reader) = self.storage.read_catalog().map_err(|error| {
-                    CommitError::OutcomeUnknown(Box::new(StorageError::from(error)))
-                })?;
+                let (bytes, reader) = self
+                    .storage
+                    .read_catalog()
+                    .map_err(|error| ImageError::Unknown(error.into()))?;
                 let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| {
-                    CommitError::OutcomeUnknown(Box::new(StorageError::from(
-                        reader.corruption("invalid newly published catalog"),
-                    )))
+                    ImageError::Unknown(reader.corruption("invalid newly published catalog").into())
                 })?;
                 self.generation = generation;
                 self.receipts = catalog.receipts;
+                self.migrations = catalog.migrations;
                 self.history_image = catalog.history;
-                let data = catalog.install(&self.layout, &reader, data);
-                self.reader = reader;
-                Ok(data)
+                self.reader = reader.clone();
+                Ok((catalog, reader))
             }
-            Ok(Publication::AlreadyCommitted { .. }) => {
-                // A reservation under the same state lock normally prevents this.
-                // Never install the supplied candidate if storage had deduplicated it.
-                Err(CommitError::OutcomeUnknown(Box::new(
-                    BeginError::AlreadyCommitted,
-                )))
-            }
-            Err(Failure::NotCommitted(error)) => Err(CommitError::NotCommitted(
-                ExecutionError::Storage(error.into()).into(),
-            )),
-            Err(Failure::OutcomeUnknown(error)) => Err(CommitError::OutcomeUnknown(Box::new(
-                StorageError::from(error),
-            ))),
+            Ok(Publication::AlreadyCommitted { .. }) => Err(ImageError::Duplicate),
+            Err(Failure::NotCommitted(error)) => Err(ImageError::Before(error.into())),
+            Err(Failure::OutcomeUnknown(error)) => Err(ImageError::Unknown(error.into())),
         }
     }
 
@@ -820,6 +860,12 @@ impl Persistent {
     pub(crate) fn set_observer(&mut self, observer: crate::persistence_testing::Observer) {
         self.observer = Some(observer);
     }
+}
+
+enum ImageError {
+    Before(StorageError),
+    Unknown(StorageError),
+    Duplicate,
 }
 
 pub(crate) struct RequestLease {
@@ -840,14 +886,14 @@ impl Drop for RequestLease {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn random_id() -> Result<[u8; 16], StorageError> {
+pub(crate) fn random_id() -> Result<[u8; 16], StorageError> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|error| StorageError::Identity(error.to_string()))?;
     Ok(id)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn random_id() -> Result<[u8; 16], StorageError> {
+pub(crate) fn random_id() -> Result<[u8; 16], StorageError> {
     Err(StorageError::UnsupportedPlatform)
 }
 

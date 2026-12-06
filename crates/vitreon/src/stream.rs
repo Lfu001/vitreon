@@ -1,4 +1,10 @@
-use std::num::NonZeroUsize;
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{EncodedParams, EvalRow, StreamError, database::Data};
 
@@ -36,6 +42,7 @@ impl StreamOptions {
             limit: Some(self.work_limit),
             examined: 0,
             failed_filter: None,
+            canceled: None,
         }
     }
 }
@@ -45,14 +52,30 @@ pub(crate) struct ScanWork {
     limit: Option<usize>,
     examined: usize,
     pub(crate) failed_filter: Option<EvalRow>,
+    canceled: Option<Arc<AtomicBool>>,
 }
 
 impl ScanWork {
+    pub(crate) fn migration(limit: usize, canceled: Arc<AtomicBool>) -> Self {
+        Self {
+            limit: Some(limit),
+            canceled: Some(canceled),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_bounded(&self) -> bool {
         self.limit.is_some()
     }
 
     pub(crate) fn step(&mut self) -> Result<(), StreamError> {
+        if self
+            .canceled
+            .as_ref()
+            .is_some_and(|canceled| canceled.load(Ordering::Acquire))
+        {
+            return Err(StreamError::Canceled);
+        }
         if let Some(limit) = self.limit {
             if self.examined == limit {
                 return Err(StreamError::BudgetExceeded { limit });
