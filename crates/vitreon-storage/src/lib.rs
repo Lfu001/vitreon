@@ -236,11 +236,20 @@ impl Store {
 
     /// Create the small identity reservation store inside the owned directory.
     pub fn create_reservations(&self, initial: &[u8]) -> Result<Self, StorageError> {
+        self.create_paged_reservations(initial, initial.len())
+    }
+
+    /// Create a reservation store with separately authenticated catalog and pages.
+    pub fn create_paged_reservations(
+        &self,
+        initial: &[u8],
+        catalog_len: usize,
+    ) -> Result<Self, StorageError> {
         self.check_running()?;
         Self::initialize(
             self.files.create_reservations()?,
             initial,
-            initial.len(),
+            catalog_len,
             self.integrity.clone(),
         )
     }
@@ -251,12 +260,21 @@ impl Store {
         mode: AccessMode,
         validate: impl FnOnce(&[u8]) -> Result<T, E>,
     ) -> Result<(Self, T), E> {
+        self.open_paged_reservations(mode, |catalog, _| validate(catalog))
+    }
+
+    /// Validate the reservation catalog and any required pages before recovery.
+    pub fn open_paged_reservations<T, E: From<StorageError>>(
+        &self,
+        mode: AccessMode,
+        validate: impl FnOnce(&[u8], SnapshotReader) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
         self.check_running()?;
         Self::open_paged_files(
             self.files.open_reservations()?,
             mode,
             self.integrity.clone(),
-            |_, catalog, _, _| validate(catalog),
+            |_, catalog, _, reader| validate(catalog, reader),
         )
     }
 
@@ -578,11 +596,16 @@ impl Store {
 
     /// Publish a reservation state without adding a transaction receipt.
     pub fn reserve(&mut self, bytes: &[u8]) -> Result<(), CommitError> {
+        self.reserve_paged(bytes, bytes.len())
+    }
+
+    /// Publish a paged reservation state without adding a transaction receipt.
+    pub fn reserve_paged(&mut self, bytes: &[u8], catalog_len: usize) -> Result<(), CommitError> {
         self.commit_inner(
             self.current.generation,
             Submission::Reservation,
             bytes,
-            bytes.len(),
+            catalog_len,
             &mut |_| Ok(()),
         )
         .map(|_| ())

@@ -116,3 +116,111 @@ impl<V: Scalar> Codec for Option<V> {
         }
     }
 }
+
+impl ScalarType {
+    pub(crate) fn same_kind(self, other: Self) -> bool {
+        self.kind == other.kind
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        match self.kind {
+            Kind::Decimal(precision, scale) => (1..=38).contains(&precision) && scale <= precision,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn rust_type(self) -> String {
+        let base = match self.kind {
+            Kind::Bool => "bool",
+            Kind::I32 => "i32",
+            Kind::I64 => "i64",
+            Kind::Text => "::std::string::String",
+            Kind::Bytes => "::std::vec::Vec<u8>",
+            Kind::Decimal(precision, scale) => {
+                let decimal = format!("::vitreon::Decimal<{precision}, {scale}>");
+                return if self.nullable {
+                    format!("::core::option::Option<{decimal}>")
+                } else {
+                    decimal
+                };
+            }
+            Kind::Float => "::vitreon::F64",
+            Kind::Uuid => "::vitreon::Uuid",
+            Kind::Date => "::vitreon::Date",
+            Kind::Timestamp => "::vitreon::Timestamp",
+        };
+        if self.nullable {
+            format!("::core::option::Option<{base}>")
+        } else {
+            base.to_owned()
+        }
+    }
+
+    pub(crate) fn encode_history(self, out: &mut crate::migration::Encoding) {
+        out.tag(self.nullable.into());
+        match self.kind {
+            Kind::Bool => out.tag(0),
+            Kind::I32 => out.tag(1),
+            Kind::I64 => out.tag(2),
+            Kind::Text => out.tag(3),
+            Kind::Bytes => out.tag(4),
+            Kind::Decimal(precision, scale) => {
+                out.tag(5);
+                out.raw(&precision.to_le_bytes());
+                out.raw(&scale.to_le_bytes());
+            }
+            Kind::Float => out.tag(6),
+            Kind::Uuid => out.tag(7),
+            Kind::Date => out.tag(8),
+            Kind::Timestamp => out.tag(9),
+        }
+    }
+}
+
+impl Value {
+    pub(crate) fn encode_history(&self, out: &mut crate::migration::Encoding) {
+        match self {
+            Self::Null => out.tag(0),
+            Self::Bool(value) => {
+                out.tag(1);
+                out.tag((*value).into());
+            }
+            Self::I32(value) => {
+                out.tag(2);
+                out.raw(&value.to_le_bytes());
+            }
+            Self::I64(value) => {
+                out.tag(3);
+                out.raw(&value.to_le_bytes());
+            }
+            Self::Text(value) => {
+                out.tag(4);
+                out.bytes(value.as_bytes());
+            }
+            Self::Bytes(value) => {
+                out.tag(5);
+                out.bytes(value);
+            }
+            Self::Decimal(value) => {
+                out.tag(6);
+                out.raw(&value.to_le_bytes());
+            }
+            Self::Float(value) => {
+                out.tag(7);
+                out.raw(&value.to_le_bytes());
+            }
+            Self::Uuid(value) => {
+                out.tag(8);
+                out.raw(value);
+            }
+            Self::Date(value) => {
+                out.tag(9);
+                out.raw(&value.to_le_bytes());
+            }
+            Self::Timestamp(value) => {
+                out.tag(10);
+                out.raw(&value.to_le_bytes());
+            }
+        }
+    }
+}

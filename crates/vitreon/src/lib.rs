@@ -83,6 +83,7 @@ mod errors;
 mod expression;
 mod group;
 mod join;
+mod migration;
 mod mutation;
 mod numeric;
 mod operation;
@@ -105,6 +106,10 @@ pub use group::{Group, GroupKey, Grouped};
 pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
 #[doc(hidden)]
 pub use join::{Optional, Present};
+pub use migration::{
+    HistoricalColumn, HistoricalRow, HistoricalTable, HistoryError, Migration, ObjectId,
+    SchemaHistory, SchemaPoint,
+};
 #[doc(hidden)]
 pub use mutation::InsertSlots;
 pub use mutation::{Batch, BatchInsert, Delete, IdentityInsert, Insert, InsertBuilder, Update};

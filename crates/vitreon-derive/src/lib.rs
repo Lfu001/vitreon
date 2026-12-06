@@ -362,22 +362,37 @@ fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
         .iter()
         .map(|field| field.ident.as_ref().unwrap());
     let mut constraints = None;
+    let mut history = None;
     for attr in input
         .attrs
         .iter()
         .filter(|attr| attr.path().is_ident("vitreon"))
     {
         attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("constraints") || constraints.is_some() {
-                return Err(meta.error("expected a single constraints = function declaration"));
+            let setting = if meta.path.is_ident("constraints") {
+                &mut constraints
+            } else if meta.path.is_ident("history") {
+                &mut history
+            } else {
+                return Err(meta.error("expected constraints or history"));
+            };
+            if setting.is_some() {
+                return Err(meta.error("duplicate schema setting"));
             }
-            constraints = Some(meta.value()?.parse::<syn::Path>()?);
+            *setting = Some(meta.value()?.parse::<syn::Path>()?);
             Ok(())
         })?;
     }
     let constraints = constraints.map(|path| {
         quote! {
             fn __constraints() -> #vitreon::Constraints { #path() }
+        }
+    });
+    let history = history.map(|path| {
+        quote! {
+            fn __history() -> ::core::option::Option<&'static #vitreon::SchemaHistory> {
+                ::core::option::Option::Some(#path())
+            }
         }
     });
     Ok(quote! {
@@ -398,6 +413,7 @@ fn expand_schema(input: &DeriveInput, fields: &FieldsNamed, vitreon: &Tokens) ->
             }
 
             #constraints
+            #history
         }
     })
 }

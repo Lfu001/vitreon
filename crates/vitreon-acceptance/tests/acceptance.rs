@@ -8,6 +8,8 @@ mod placement;
 mod relational;
 #[path = "result_streams.rs"]
 mod result_streams;
+#[path = "schema_history.rs"]
+mod schema_history;
 #[path = "transaction_retries.rs"]
 mod transaction_retries;
 #[path = "typed_operations.rs"]

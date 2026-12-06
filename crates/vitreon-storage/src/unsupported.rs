@@ -9,6 +9,10 @@ pub enum Store {}
 pub enum SnapshotReader {}
 
 impl SnapshotReader {
+    pub fn validate_page_extent(&self, _: u64, _: u64) -> Result<(), StorageError> {
+        Err(StorageError::UnsupportedPlatform)
+    }
+
     pub fn page(&self, _: u64, _: u64, _: [u8; 32]) -> Result<Vec<u8>, StorageError> {
         match *self {}
     }
@@ -44,6 +48,22 @@ impl Store {
     }
 
     pub fn reserve(&mut self, _: &[u8]) -> Result<(), CommitError> {
+        match *self {}
+    }
+
+    pub fn create_paged_reservations(&self, _: &[u8], _: usize) -> Result<Self, StorageError> {
+        match *self {}
+    }
+
+    pub fn open_paged_reservations<T, E: From<StorageError>>(
+        &self,
+        _: AccessMode,
+        _: impl FnOnce(&[u8], SnapshotReader) -> Result<T, E>,
+    ) -> Result<(Self, T), E> {
+        match *self {}
+    }
+
+    pub fn reserve_paged(&mut self, _: &[u8], _: usize) -> Result<(), CommitError> {
         match *self {}
     }
 

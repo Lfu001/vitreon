@@ -58,12 +58,7 @@ impl SnapshotReader {
         length: u64,
         expected: [u8; 32],
     ) -> Result<Vec<u8>, StorageError> {
-        if !offset
-            .checked_add(length)
-            .is_some_and(|end| end <= self.page_limit)
-        {
-            return Err(self.corruption("page falls outside the published payload"));
-        }
+        self.validate_page_extent(offset, length)?;
         let length = usize::try_from(length).map_err(|_| self.corruption("page is too large"))?;
         let mut bytes = Vec::new();
         bytes
@@ -75,6 +70,18 @@ impl SnapshotReader {
             return Err(self.corruption("snapshot page digest mismatch"));
         }
         Ok(bytes)
+    }
+
+    /// Check a referenced extent without reading its contents.
+    pub fn validate_page_extent(&self, offset: u64, length: u64) -> Result<(), StorageError> {
+        if offset
+            .checked_add(length)
+            .is_some_and(|end| end <= self.page_limit)
+        {
+            Ok(())
+        } else {
+            Err(self.corruption("page falls outside the published payload"))
+        }
     }
 
     /// Verify the targeted request receipt at the authenticated generation.

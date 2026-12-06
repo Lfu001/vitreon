@@ -4,7 +4,9 @@ use crate::{
     Column, EncodedParams, EvalRow, ExecutionError, Expr, Predicate, ScalarValue, Schema,
     SchemaError, Table,
     database::Data,
+    expression::{CheckProgram, Fingerprints},
     persistent::{ConstraintDefinition, ConstraintKind, StoredTable},
+    schema::logical_name,
 };
 
 mod sealed {
@@ -116,7 +118,7 @@ enum Kind {
     },
     Check {
         parameters: bool,
-        fingerprint: Option<[u8; 32]>,
+        fingerprints: Option<Fingerprints>,
     },
 }
 
@@ -202,10 +204,10 @@ impl Constraints {
     ) -> Self {
         self.0.push(Constraint {
             name,
-            local: Columns::new::<T>(Vec::new()),
+            local: Columns::new::<T>(condition.check_columns.clone()),
             kind: Kind::Check {
                 parameters: !condition.layouts.is_empty(),
-                fingerprint: condition.fingerprint,
+                fingerprints: condition.fingerprints.clone(),
             },
             validate: Box::new(move |data| {
                 let params = EncodedParams::Scalars(Vec::new());
@@ -262,12 +264,20 @@ impl Constraints {
     pub(crate) fn definitions(
         &self,
         tables: &[StoredTable],
+        versioned: bool,
     ) -> Result<Vec<ConstraintDefinition>, SchemaError> {
         let table = |id: TypeId| {
             tables
                 .iter()
                 .find(|table| table.id == id)
                 .map(|table| table.definition.name.clone())
+        };
+        let column_names = |columns: &Columns| {
+            columns
+                .ordered
+                .iter()
+                .map(|name| if versioned { logical_name(name) } else { name }.to_string())
+                .collect::<Vec<_>>()
         };
         let mut definitions = Vec::new();
         for constraint in &self.0 {
@@ -277,22 +287,35 @@ impl Constraints {
                 Kind::Unique => ConstraintKind::Unique,
                 Kind::Foreign { target, .. } => ConstraintKind::Foreign {
                     table: table(target.table).ok_or_else(missing_table)?,
-                    columns: target.ordered.iter().map(ToString::to_string).collect(),
+                    columns: column_names(target),
                 },
-                Kind::Check { fingerprint, .. } => ConstraintKind::Check {
-                    fingerprint: fingerprint
-                        .ok_or(SchemaError::UnsupportedPersistentCheck(constraint.name))?,
-                },
+                Kind::Check { fingerprints, .. } => {
+                    let ids = fingerprints
+                        .as_ref()
+                        .ok_or(SchemaError::UnsupportedPersistentCheck(constraint.name))?;
+                    let program = versioned.then(|| CheckProgram::new(&ids.logical));
+                    let fingerprint = program
+                        .as_ref()
+                        .and_then(CheckProgram::fingerprint)
+                        .unwrap_or(ids.legacy);
+                    ConstraintKind::Check {
+                        fingerprint,
+                        program,
+                    }
+                }
             };
+            let mut columns = column_names(&constraint.local);
+            if matches!(constraint.kind, Kind::Check { .. }) {
+                if versioned {
+                    columns.sort_unstable();
+                } else {
+                    columns.clear();
+                }
+            }
             definitions.push(ConstraintDefinition {
                 name: constraint.name.to_owned(),
                 table: table_name,
-                columns: constraint
-                    .local
-                    .ordered
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
+                columns,
                 kind,
             });
         }
@@ -316,6 +339,13 @@ impl Constraints {
                 }
                 (constraint.validate)(data)?;
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_all(&self, data: &Data) -> Result<(), ExecutionError> {
+        for constraint in &self.0 {
+            (constraint.validate)(data)?;
         }
         Ok(())
     }

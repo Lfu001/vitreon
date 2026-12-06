@@ -10,9 +10,9 @@ use std::{
 
 use crate::{
     BeginError, Column, CommitError, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, ForkError, OpenError, Operation, Params, Pipeline, PrepareError, Prepared,
-    RequestId, RequestStatus, RequestStatusError, RetryPolicy, ScalarValue, Schema, StorageError,
-    Table, Target, Transaction,
+    ExecutionError, ForkError, MigrationError, ObjectId, OpenError, Operation, Params, Pipeline,
+    PrepareError, Prepared, RequestId, RequestStatus, RequestStatusError, RetryPolicy, ScalarValue,
+    Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError, Table, Target, Transaction,
     concurrency::{Locks, Owner, RowId},
     persistent::{LookupPositions, Persistent, RequestLease, RowIdentities, StoredRows},
     schema::Invariant,
@@ -97,6 +97,86 @@ impl<S: Schema> Database<S> {
     /// Open an existing database for reading, checking that its schema matches `S`.
     pub async fn open_read_only(target: &Target) -> Result<Self, OpenError> {
         Self::open_with_access(target, true)
+    }
+
+    /// Apply one declared schema migration to a closed persistent target.
+    ///
+    /// `Previous` must match the entire committed predecessor, and this
+    /// schema must bind its strict, direct successor. The same publication
+    /// replaces the data and appends the history. An existing owner prevents
+    /// migration. After an unknown outcome, use typed open to check the
+    /// committed version before making another request.
+    pub async fn migrate_from<Previous: Schema>(target: &Target) -> Result<Self, MigrationError> {
+        let previous = Previous::__history().ok_or(MigrationError::HistoryMismatch)?;
+        previous
+            .verify_schema::<Previous>()
+            .map_err(|_| SchemaError::HistoryMismatch)?;
+        Self::migrate(target, previous).await
+    }
+
+    /// Apply a declared direct successor to a closed persistent database.
+    ///
+    /// The predecessor comes from a derived history or its adopted lock.
+    /// Vitreon verifies the complete stored predecessor against that history
+    /// and the proposed successor against the current Rust schema `S`.
+    pub async fn migrate(
+        target: &Target,
+        previous: &SchemaHistory,
+    ) -> Result<Self, MigrationError> {
+        if matches!(target.0, Location::Temporary(_)) {
+            return Err(MigrationError::Temporary);
+        }
+        let path = target.0.persistent_path(false).map_err(OpenError::from)?;
+        let (persistent, data, sequences) = Persistent::migrate::<S>(&path, previous)?;
+        let store = Arc::new(Store::new::<S>(data, Some(persistent), sequences));
+        Ok(Self::new(store, false))
+    }
+
+    /// The validated history point of this persistent database, if bound.
+    pub fn schema_point(&self) -> Option<SchemaPoint> {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_ref()?
+            .schema_point()
+    }
+
+    /// The durable identity of table `T` in the bound schema history.
+    pub fn table_id<T: Table>(&self) -> Option<ObjectId> {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_ref()?
+            .table_id(TypeId::of::<T>())
+    }
+
+    /// The durable identity of a typed column in the bound schema history.
+    pub fn column_id<T: Table, V: ScalarValue>(&self, column: Column<T, V>) -> Option<ObjectId> {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_ref()?
+            .column_id(TypeId::of::<T>(), column.name)
+    }
+
+    /// Read and verify all stored schema history records.
+    ///
+    /// Returns `false` for a database without a persistent versioned history.
+    /// Ordinary open verifies the descriptor and history header. This
+    /// operation also reads the body and matches it to the bound history.
+    pub async fn audit_schema_history(&self) -> Result<bool, StorageError> {
+        self.store.with_stop_notification(|state| {
+            state
+                .persistent
+                .as_mut()
+                .map_or(Ok(false), Persistent::audit_history)
+        })
     }
 
     fn open_with_access(target: &Target, read_only: bool) -> Result<Self, OpenError> {
@@ -639,6 +719,13 @@ impl Clone for TableData {
 }
 
 impl TableData {
+    pub(crate) fn loaded(rows: Vec<EvalRow>) -> Self {
+        Self {
+            rows: TableRows::Loaded(rows),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn stored(rows: StoredRows, version: Arc<()>) -> Self {
         Self {
             version,

@@ -20,7 +20,7 @@ pub(super) struct Page {
 }
 
 impl Page {
-    fn write<T: Serialize>(bytes: &mut Vec<u8>, data: &T) -> Self {
+    pub(super) fn write<T: Serialize>(bytes: &mut Vec<u8>, data: &T) -> Self {
         let offset = bytes.len();
         serde_json::to_writer(&mut *bytes, data).expect("page values are serializable");
         let page = &bytes[offset..];
@@ -31,7 +31,10 @@ impl Page {
         }
     }
 
-    fn read<T: DeserializeOwned>(self, reader: &SnapshotReader) -> Result<T, StorageError> {
+    pub(super) fn read<T: DeserializeOwned>(
+        self,
+        reader: &SnapshotReader,
+    ) -> Result<T, StorageError> {
         let bytes = reader.page(self.offset, self.len, self.hash)?;
         serde_json::from_slice(&bytes)
             .map_err(|_| reader.corruption("invalid snapshot page").into())
@@ -156,6 +159,28 @@ pub(super) struct TablePages {
 }
 
 impl TablePages {
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn row_values(
+        &self,
+        reader: &SnapshotReader,
+        index: usize,
+    ) -> Result<Option<Vec<Value>>, StorageError> {
+        if index >= self.count {
+            return Ok(None);
+        }
+        let invalid =
+            || StorageError::from(reader.corruption("row does not match its published layout"));
+        let page: Page = find(reader, self.rows, &index)?.ok_or_else(invalid)?;
+        let values: Vec<Value> = page.read(reader)?;
+        if values.len() != self.indexes.len() {
+            return Err(invalid());
+        }
+        Ok(Some(values))
+    }
+
     pub(super) fn matches_columns(&self, count: usize) -> bool {
         self.indexes.len() == count && self.rows.is_some() == (self.count != 0)
     }
@@ -169,14 +194,19 @@ impl TablePages {
             })
     }
 
-    pub(super) fn write(bytes: &mut Vec<u8>, rows: &[EvalRow], columns: usize) -> Self {
-        let mut indexes = vec![HashMap::<_, Vec<usize>>::new(); columns];
+    pub(super) fn write(bytes: &mut Vec<u8>, rows: &[EvalRow], columns: &[StoredColumn]) -> Self {
+        let mut indexes = vec![HashMap::<_, Vec<usize>>::new(); columns.len()];
+        let mut order: Vec<_> = (0..columns.len()).collect();
+        order.sort_by_key(|&runtime| columns[runtime].disk_index);
         let row_pages: Vec<_> = rows
             .iter()
             .enumerate()
             .map(|(position, row)| {
                 let fields = row.get::<EncodedRow>();
-                let values: Vec<_> = fields.iter().map(EncodedScalar::persistent_value).collect();
+                let values: Vec<_> = order
+                    .iter()
+                    .map(|&runtime| fields[runtime].persistent_value())
+                    .collect();
                 for (index, value) in indexes.iter_mut().zip(&values) {
                     if !matches!(value, Value::Null) {
                         index.entry(value_hash(value)).or_default().push(position);
@@ -243,24 +273,22 @@ impl StoredRows {
     }
 
     pub(crate) fn row(&self, index: usize) -> Result<Option<EvalRow>, ExecutionError> {
-        if index >= self.pages.count {
+        let Some(mut values) = self.pages.row_values(&self.reader, index)? else {
             return Ok(None);
-        }
+        };
         let invalid = || {
             StorageError::from(
                 self.reader
                     .corruption("row does not match its published layout"),
             )
         };
-        let page: Page = find(&self.reader, self.pages.rows, &index)?.ok_or_else(invalid)?;
-        let values: Vec<Value> = page.read::<Vec<_>>(&self.reader)?;
-        if values.len() != self.columns.len() {
-            return Err(invalid().into());
-        }
-        let values = values
-            .into_iter()
-            .zip(&*self.columns)
-            .map(|(value, column)| (column.decode)(value))
+        let values = self
+            .columns
+            .iter()
+            .map(|column| {
+                let value = std::mem::replace(&mut values[column.disk_index], Value::Null);
+                (column.decode)(value)
+            })
             .collect::<Option<EncodedRow>>()
             .ok_or_else(invalid)?;
         let id = self.identities.row(index);
@@ -272,7 +300,7 @@ impl StoredRows {
         column: usize,
         value: &EncodedScalar,
     ) -> Result<LookupPositions, ExecutionError> {
-        let root = self.pages.indexes[column];
+        let root = self.pages.indexes[self.columns[column].disk_index];
         let key = value_hash(&value.persistent_value());
         let Some(pages): Option<MatchPages> = find(&self.reader, root, &key)? else {
             return Ok(LookupPositions::default());

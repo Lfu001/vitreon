@@ -1,6 +1,6 @@
 use std::{
     any::{TypeId, type_name},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::Path,
     sync::Arc,
@@ -9,15 +9,24 @@ use std::{
 use serde::{Deserialize, Serialize};
 use vitreon_storage::SnapshotReader;
 
+mod history;
+mod migration;
 mod pages;
+mod reservations;
+use history::HistoryImage;
 pub(crate) use pages::{LookupPositions, RowIdentities, StoredRows};
 use pages::{ReceiptIndex, TablePages};
+use reservations::Reservations;
 
 use crate::{
     BeginError, CommitError, Constraints, CreateError, EncodedScalar, ExecutionError, ForkError,
-    OpenError, RequestStatusError, Schema, SchemaError, StorageError, Table,
+    ObjectId, OpenError, RequestStatusError, Schema, SchemaError, SchemaHistory, SchemaPoint,
+    StorageError, Table,
     database::{Data, Store, TableData},
+    expression::CheckProgram,
+    migration::{HistoryTable, LogicalTable},
     persistent_scalar::{self, ScalarType, Value},
+    schema::logical_name,
 };
 
 const FORMAT: u32 = 1;
@@ -74,6 +83,7 @@ pub struct StoredColumn {
     name: &'static str,
     scalar: ScalarType,
     decode: fn(Value) -> Option<EncodedScalar>,
+    disk_index: usize,
 }
 
 impl StoredColumn {
@@ -83,6 +93,7 @@ impl StoredColumn {
             name,
             scalar: persistent_scalar::scalar_type::<V>(),
             decode: |value| persistent_scalar::decode::<V>(value).map(EncodedScalar::new),
+            disk_index: 0,
         }
     }
 }
@@ -97,7 +108,10 @@ pub struct StoredTable {
 impl StoredTable {
     #[doc(hidden)]
     pub fn __new<T: Table>(name: &'static str) -> Option<Self> {
-        let columns = T::__persistent_columns()?;
+        let mut columns = T::__persistent_columns()?;
+        for (index, column) in columns.iter_mut().enumerate() {
+            column.disk_index = index;
+        }
         let definition = TableDefinition {
             name: name.to_owned(),
             row_type: type_name::<T>().to_owned(),
@@ -113,6 +127,29 @@ impl StoredTable {
             columns: columns.into(),
         })
     }
+
+    fn normalize_names(&mut self) {
+        self.definition.name = logical_name(&self.definition.name).to_owned();
+        let columns = Arc::get_mut(&mut self.columns).expect("new layout owns its columns");
+        for (column, (name, _)) in columns.iter_mut().zip(&mut self.definition.columns) {
+            column.name = logical_name(column.name);
+            *name = column.name.to_owned();
+        }
+    }
+
+    fn canonicalize(&mut self) {
+        let mut order: Vec<_> = (0..self.columns.len()).collect();
+        order.sort_by_key(|&index| self.columns[index].name);
+        let columns = Arc::get_mut(&mut self.columns).expect("new layout owns its columns");
+        for (disk, &runtime) in order.iter().enumerate() {
+            columns[runtime].disk_index = disk;
+        }
+        self.definition.row_type.clear();
+        self.definition.columns.sort_by(|a, b| a.0.cmp(&b.0));
+        for index in &mut self.definition.primary_key {
+            *index = columns[*index].disk_index;
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +160,24 @@ pub(crate) struct TableDefinition {
     primary_key: Vec<usize>,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+impl TableDefinition {
+    pub(crate) fn logical(&self) -> LogicalTable {
+        LogicalTable {
+            columns: self
+                .columns
+                .iter()
+                .map(|(name, ty)| (logical_name(name).to_owned(), *ty))
+                .collect(),
+            key: self
+                .primary_key
+                .iter()
+                .map(|&position| logical_name(&self.columns[position].0).to_owned())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ConstraintDefinition {
     pub(crate) name: String,
     pub(crate) table: String,
@@ -131,30 +185,107 @@ pub(crate) struct ConstraintDefinition {
     pub(crate) kind: ConstraintKind,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ConstraintKind {
     Unique,
-    Foreign { table: String, columns: Vec<String> },
-    Check { fingerprint: [u8; 32] },
+    Foreign {
+        table: String,
+        columns: Vec<String>,
+    },
+    Check {
+        fingerprint: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<CheckProgram>,
+    },
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
-struct SchemaDefinition {
+pub(crate) struct SchemaDefinition {
     name: String,
     tables: Vec<TableDefinition>,
-    constraints: Vec<ConstraintDefinition>,
+    pub(crate) constraints: Vec<ConstraintDefinition>,
 }
 
-struct Layout {
-    tables: Vec<StoredTable>,
-    definition: SchemaDefinition,
+impl SchemaDefinition {
+    pub(crate) fn versioned(
+        tables: &BTreeMap<String, LogicalTable>,
+        constraints: &[ConstraintDefinition],
+    ) -> Self {
+        Self {
+            name: String::new(),
+            tables: tables
+                .iter()
+                .map(|(name, table)| {
+                    let columns: Vec<_> = table
+                        .columns
+                        .iter()
+                        .map(|(name, ty)| (name.clone(), *ty))
+                        .collect();
+                    let primary_key = table
+                        .key
+                        .iter()
+                        .map(|name| {
+                            columns
+                                .binary_search_by(|(column, _)| column.cmp(name))
+                                .expect("verified primary-key column")
+                        })
+                        .collect();
+                    TableDefinition {
+                        name: name.clone(),
+                        row_type: String::new(),
+                        columns,
+                        primary_key,
+                    }
+                })
+                .collect(),
+            constraints: constraints.to_vec(),
+        }
+    }
+}
+
+pub(crate) struct Layout {
+    pub(crate) tables: Vec<StoredTable>,
+    pub(crate) definition: SchemaDefinition,
+    history: Option<&'static SchemaHistory>,
 }
 
 impl Layout {
     fn new<S: Schema>(constraints: &Constraints) -> Result<Self, SchemaError> {
+        let history = S::__history();
+        let mut layout = Self::unbound::<S>(constraints, history.is_some())?;
+        if let Some(history) = history {
+            if !history.matches(&layout) {
+                return Err(SchemaError::HistoryMismatch);
+            }
+            layout.history = Some(history);
+            layout
+                .tables
+                .sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
+            for table in &mut layout.tables {
+                table.canonicalize();
+            }
+            layout.definition.name.clear();
+            layout.definition.tables = layout
+                .tables
+                .iter()
+                .map(|table| table.definition.clone())
+                .collect();
+        }
+        Ok(layout)
+    }
+
+    pub(crate) fn unbound<S: Schema>(
+        constraints: &Constraints,
+        versioned: bool,
+    ) -> Result<Self, SchemaError> {
         S::__validate_columns()?;
         constraints.validate_schema::<S>()?;
-        let tables = S::__persistent_tables().ok_or(SchemaError::MissingPersistentLayout)?;
+        let mut tables = S::__persistent_tables().ok_or(SchemaError::MissingPersistentLayout)?;
+        if versioned {
+            for table in &mut tables {
+                table.normalize_names();
+            }
+        }
         let mut seen = HashSet::with_capacity(tables.len());
         if tables.iter().any(|table| !seen.insert(table.id)) {
             return Err(SchemaError::DuplicatePersistentTable);
@@ -165,9 +296,19 @@ impl Layout {
                 .iter()
                 .map(|table| table.definition.clone())
                 .collect(),
-            constraints: constraints.definitions(&tables)?,
+            constraints: constraints.definitions(&tables, versioned)?,
         };
-        Ok(Self { tables, definition })
+        Ok(Self {
+            tables,
+            definition,
+            history: None,
+        })
+    }
+
+    fn history_table(&self, id: TypeId) -> Option<&HistoryTable> {
+        let history = self.history?;
+        let table = self.tables.iter().find(|table| table.id == id)?;
+        history.tables.get(&table.definition.name)
     }
 }
 
@@ -176,6 +317,8 @@ struct Catalog {
     format: u32,
     database: [u8; 16],
     schema: SchemaDefinition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryImage>,
     tables: Vec<TableCatalog>,
     receipts: ReceiptIndex,
 }
@@ -185,6 +328,8 @@ struct CatalogRef<'a> {
     format: u32,
     database: [u8; 16],
     schema: &'a SchemaDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryImage>,
     tables: Vec<TableCatalog>,
     receipts: ReceiptIndex,
 }
@@ -204,8 +349,13 @@ impl Catalog {
         data: &Data,
         sequences: &Sequences,
         receipts: &[[u8; 16]],
+        revision: u64,
     ) -> Result<(Vec<u8>, usize), ExecutionError> {
         let mut bytes = Vec::new();
+        let history = layout
+            .history
+            .map(|history| HistoryImage::write(history, revision, &mut bytes))
+            .transpose()?;
         let mut tables = Vec::with_capacity(layout.tables.len());
         for table in &layout.tables {
             let rows = data.tables.get(&table.id).map_or_else(
@@ -213,7 +363,7 @@ impl Catalog {
                 |table| table.rows(),
             )?;
             tables.push(TableCatalog {
-                pages: TablePages::write(&mut bytes, &rows, table.columns.len()),
+                pages: TablePages::write(&mut bytes, &rows, &table.columns),
                 sequence: sequences.get(&table.id).copied().unwrap_or_default(),
             });
         }
@@ -225,6 +375,7 @@ impl Catalog {
                 format: FORMAT,
                 database,
                 schema: &layout.definition,
+                history,
                 tables,
                 receipts,
             },
@@ -240,32 +391,44 @@ impl Catalog {
         reader: &SnapshotReader,
         path: &Path,
     ) -> Result<Self, OpenError> {
+        let catalog = Self::decode(bytes, reader, path)?;
+        if catalog.schema != layout.definition {
+            return Err(OpenError::SchemaMismatch);
+        }
+        match (catalog.history, layout.history) {
+            (Some(image), Some(expected)) => image.validate(expected, reader)?,
+            (None, None) => {}
+            _ => return Err(OpenError::SchemaMismatch),
+        }
+        catalog.validate_tables(reader)?;
+        Ok(catalog)
+    }
+
+    fn decode(bytes: &[u8], reader: &SnapshotReader, path: &Path) -> Result<Self, OpenError> {
         let catalog: Self = serde_json::from_slice(bytes)
             .map_err(|_| StorageError::from(reader.corruption("invalid database catalog")))?;
         if catalog.format != FORMAT {
             return Err(StorageError::UnsupportedFormat(path.to_owned()).into());
         }
-        if catalog.schema != layout.definition {
-            return Err(OpenError::SchemaMismatch);
-        }
-        if !catalog.matches(layout) {
-            return Err(StorageError::from(
-                reader.corruption("invalid table layout in the catalog"),
-            )
-            .into());
-        }
         Ok(catalog)
     }
 
-    fn matches(&self, layout: &Layout) -> bool {
-        self.tables.len() == layout.tables.len()
+    fn validate_tables(&self, reader: &SnapshotReader) -> Result<(), OpenError> {
+        if self.tables.len() == self.schema.tables.len()
             && self
                 .tables
                 .iter()
-                .zip(&layout.tables)
+                .zip(&self.schema.tables)
                 .all(|(table, definition)| {
                     table.sequence >= 0 && table.pages.matches_columns(definition.columns.len())
                 })
+        {
+            Ok(())
+        } else {
+            Err(reader
+                .corruption("invalid table layout in the catalog")
+                .into())
+        }
     }
 
     fn install(self, layout: &Layout, reader: &SnapshotReader, previous: &Data) -> Data {
@@ -294,66 +457,6 @@ impl Catalog {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct ReservationCatalog {
-    database: [u8; 16],
-    floors: Vec<i64>,
-}
-
-struct Reservations {
-    state: ReservationCatalog,
-    storage: vitreon_storage::Store,
-}
-
-impl Reservations {
-    fn create(
-        store: &vitreon_storage::Store,
-        database: [u8; 16],
-        floors: Vec<i64>,
-    ) -> Result<Self, StorageError> {
-        let state = ReservationCatalog { database, floors };
-        let payload = serde_json::to_vec(&state).expect("reservation metadata is serializable");
-        let storage = store.create_reservations(&payload)?;
-        Ok(Self { state, storage })
-    }
-
-    fn open(
-        store: &vitreon_storage::Store,
-        mode: vitreon_storage::AccessMode,
-        catalog: &Catalog,
-        path: &Path,
-    ) -> Result<Self, StorageError> {
-        let corrupt = || StorageError::Corruption {
-            path: path.join("identities"),
-            detail: "identity reservations do not cover the published sequences",
-        };
-        let (storage, state) = store.open_reservations(mode, |bytes| {
-            let state: ReservationCatalog = serde_json::from_slice(bytes).map_err(|_| corrupt())?;
-            if state.database != catalog.database
-                || state.floors.len() != catalog.tables.len()
-                || state
-                    .floors
-                    .iter()
-                    .zip(&catalog.tables)
-                    .any(|(reserved, table)| reserved < &table.sequence)
-            {
-                return Err(corrupt());
-            }
-            Ok(state)
-        })?;
-        Ok(Self { state, storage })
-    }
-
-    fn reserve(&mut self, table: usize, value: i64) -> Result<(), StorageError> {
-        self.state.floors[table] = value;
-        let bytes = serde_json::to_vec(&self.state).expect("reservation metadata is serializable");
-        self.storage.reserve(&bytes).map_err(|error| match error {
-            vitreon_storage::CommitError::NotCommitted(cause)
-            | vitreon_storage::CommitError::OutcomeUnknown(cause) => StorageError::from(cause),
-        })
-    }
-}
-
 pub(crate) struct Persistent {
     layout: Layout,
     database: [u8; 16],
@@ -362,6 +465,7 @@ pub(crate) struct Persistent {
     active: HashSet<RequestId>,
     reader: SnapshotReader,
     receipts: ReceiptIndex,
+    history_image: Option<HistoryImage>,
     reservations: Reservations,
     #[cfg(feature = "fault-injection")]
     observer: Option<crate::persistence_testing::Observer>,
@@ -376,8 +480,8 @@ impl Persistent {
         let layout = Layout::new::<S>(&data.constraints)?;
         let database = random_id()?;
         let sequences = HashMap::new();
-        let (bytes, catalog_len) = Catalog::encode(database, &layout, &data, &sequences, &[])
-            .expect("an empty database has no unloaded rows");
+        let (bytes, catalog_len) = Catalog::encode(database, &layout, &data, &sequences, &[], 0)
+            .map_err(|_| SchemaError::HistoryMismatch)?;
         let storage = vitreon_storage::Store::create_paged(path, &bytes, catalog_len)
             .map_err(create_error)?;
         Self::finish_create(storage, database, layout, data, &sequences)
@@ -399,12 +503,18 @@ impl Persistent {
         let prefix_len = catalog
             .tables
             .iter()
-            .try_fold(0, |end, table| Some(end.max(table.pages.end()?)))
+            .try_fold(
+                catalog.history.map_or(0, HistoryImage::end),
+                |end, table| Some(end.max(table.pages.end()?)),
+            )
             .ok_or_else(|| StorageError::from(reader.corruption("fork table pages overflow")))
             .map_err(ExecutionError::from)?;
         let database = random_id().map_err(CreateError::from)?;
         catalog.database = database;
         catalog.receipts = ReceiptIndex::default();
+        if let Some(image) = &mut catalog.history {
+            image.revision = 0;
+        }
         let bytes = serde_json::to_vec(&catalog).expect("catalog values are serializable");
         let data = Data {
             constraints: data.constraints,
@@ -434,19 +544,24 @@ impl Persistent {
         data: Data,
         sequences: &Sequences,
     ) -> Result<(Self, Data), CreateError> {
-        let floors = layout
-            .tables
-            .iter()
-            .map(|table| sequences.get(&table.id).copied().unwrap_or_default())
-            .collect();
-        let reservations = Reservations::create(&storage, database, floors)?;
+        let reservations = Reservations::create(&storage, database, &layout, sequences)?;
         let (bytes, reader) = storage.read_catalog().map_err(StorageError::from)?;
         let catalog: Catalog =
             serde_json::from_slice(&bytes).expect("fresh catalog was encoded by this library");
         let receipts = catalog.receipts;
+        let history_image = catalog.history;
         let data = catalog.install(&layout, &reader, &data);
         Ok((
-            Self::new(layout, database, storage, 0, reader, receipts, reservations),
+            Self::new(
+                layout,
+                database,
+                storage,
+                0,
+                reader,
+                receipts,
+                history_image,
+                reservations,
+            ),
             data,
         ))
     }
@@ -457,6 +572,40 @@ impl Persistent {
     ) -> Result<(Self, Data, Sequences), OpenError> {
         let constraints = S::__constraints();
         let layout = Layout::new::<S>(&constraints)?;
+        Self::open_layout(path, read_only, layout, constraints)
+    }
+
+    pub(crate) fn schema_point(&self) -> Option<SchemaPoint> {
+        self.layout.history.map(SchemaHistory::point)
+    }
+
+    pub(crate) fn table_id(&self, table: TypeId) -> Option<ObjectId> {
+        self.layout.history_table(table).map(|table| table.id)
+    }
+
+    pub(crate) fn column_id(&self, table: TypeId, name: &str) -> Option<ObjectId> {
+        self.layout
+            .history_table(table)?
+            .columns
+            .get(logical_name(name))
+            .copied()
+    }
+
+    pub(crate) fn audit_history(&mut self) -> Result<bool, StorageError> {
+        self.verify()?;
+        let Some((image, history)) = self.history_image.zip(self.layout.history) else {
+            return Ok(false);
+        };
+        image.audit(history, &self.reader)?;
+        Ok(true)
+    }
+
+    fn open_layout(
+        path: &Path,
+        read_only: bool,
+        layout: Layout,
+        constraints: Constraints,
+    ) -> Result<(Self, Data, Sequences), OpenError> {
         let mode = if read_only {
             vitreon_storage::AccessMode::ReadOnly
         } else {
@@ -474,12 +623,13 @@ impl Persistent {
             )?;
         let database = catalog.database;
         let receipts = catalog.receipts;
+        let history_image = catalog.history;
         let data = catalog.install(&layout, &reader, &Data::new(constraints));
         let sequences = layout
             .tables
             .iter()
-            .zip(&reservations.state.floors)
-            .map(|(table, &floor)| (table.id, floor))
+            .enumerate()
+            .map(|(index, table)| (table.id, reservations.floor(index)))
             .collect();
         let state = Self::new(
             layout,
@@ -488,6 +638,7 @@ impl Persistent {
             generation,
             reader,
             receipts,
+            history_image,
             reservations,
         );
         Ok((state, data, sequences))
@@ -500,6 +651,7 @@ impl Persistent {
         generation: u64,
         reader: SnapshotReader,
         receipts: ReceiptIndex,
+        history_image: Option<HistoryImage>,
         reservations: Reservations,
     ) -> Self {
         Self {
@@ -509,6 +661,7 @@ impl Persistent {
             generation,
             reader,
             receipts,
+            history_image,
             reservations,
             active: HashSet::new(),
             #[cfg(feature = "fault-injection")]
@@ -598,9 +751,16 @@ impl Persistent {
             CommitError::NotCommitted(ExecutionError::Storage(error.into()).into())
         })?;
         receipts.push(id.storage_id().0.to_le_bytes());
-        let (bytes, catalog_len) =
-            Catalog::encode(self.database, &self.layout, data, sequences, &receipts)
-                .map_err(|error| CommitError::NotCommitted(error.into()))?;
+        let revision = self.history_image.map_or(0, |image| image.revision);
+        let (bytes, catalog_len) = Catalog::encode(
+            self.database,
+            &self.layout,
+            data,
+            sequences,
+            &receipts,
+            revision,
+        )
+        .map_err(|error| CommitError::NotCommitted(error.into()))?;
         #[cfg(feature = "fault-injection")]
         let result = if let Some(observer) = &mut self.observer {
             self.storage.commit_admitted_with_observer(
@@ -630,6 +790,7 @@ impl Persistent {
                 })?;
                 self.generation = generation;
                 self.receipts = catalog.receipts;
+                self.history_image = catalog.history;
                 let data = catalog.install(&self.layout, &reader, data);
                 self.reader = reader;
                 Ok(data)

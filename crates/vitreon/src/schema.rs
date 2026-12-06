@@ -2,17 +2,23 @@ use std::{any::TypeId, hash::Hash, marker::PhantomData};
 
 use crate::{
     BindError, Constraints, EncodedParams, EncodedRow, EncodedScalar, Param, ScalarValue,
-    SchemaError, StoredColumn, StoredTable,
+    SchemaError, SchemaHistory, StoredColumn, StoredTable,
 };
 
 // These types use exact identities at runtime, so their type parameters cannot be coerced.
 pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
+
+pub(crate) fn logical_name(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
 
 /// A database's table set. Implement with [`derive(Schema)`](crate::Schema)
 /// on a concrete struct whose field types implement [`Table`].
 ///
 /// Use `#[vitreon(constraints = function)]` to register additional constraints.
 /// See [`Constraints`] for typed UNIQUE, foreign-key, and CHECK declarations.
+/// Use `#[vitreon(history = function)]` to bind a shared, validated
+/// [`SchemaHistory`] for a versioned persistent database.
 pub trait Schema: Send + Sync + 'static {
     #[doc(hidden)]
     fn __table_ids() -> &'static [TypeId];
@@ -30,6 +36,11 @@ pub trait Schema: Send + Sync + 'static {
     #[doc(hidden)]
     fn __constraints() -> Constraints {
         Constraints::new()
+    }
+
+    #[doc(hidden)]
+    fn __history() -> Option<&'static SchemaHistory> {
+        None
     }
 }
 

@@ -8,7 +8,7 @@ pub enum CreateError {
     /// The target already contains a database.
     #[error("a database already exists at this target")]
     AlreadyExists,
-    /// The schema contains an invalid constraint declaration.
+    /// The schema definition or its history binding is invalid.
     #[error(transparent)]
     InvalidSchema(#[from] SchemaError),
     /// The target could not be resolved.
@@ -19,9 +19,12 @@ pub enum CreateError {
     Storage(#[from] StorageError),
 }
 
-/// An invalid relational constraint declaration.
+/// An invalid schema definition, constraint declaration, or history binding.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SchemaError {
+    /// The bound history does not describe the schema's current Rust definition.
+    #[error("the schema differs from the bound history descriptor")]
+    HistoryMismatch,
     /// Persistent tables and schemas need column encodings supplied by their derives.
     #[error("the schema lacks a persistent table layout")]
     MissingPersistentLayout,
@@ -83,6 +86,33 @@ impl From<TargetError> for OpenError {
             error => Self::Target(error),
         }
     }
+}
+
+/// Failure to apply an explicit schema migration.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum MigrationError {
+    /// The target must contain an exclusively available persistent database.
+    #[error("schema migration requires a persistent target")]
+    Temporary,
+    /// The destination is not a strict append-only extension of the source history.
+    #[error("the destination history does not extend the source history")]
+    HistoryMismatch,
+    /// The predecessor database could not be opened and verified.
+    #[error(transparent)]
+    Source(#[from] OpenError),
+    /// The destination schema or history is invalid.
+    #[error(transparent)]
+    InvalidSchema(#[from] SchemaError),
+    /// Reading or verifying the candidate rows failed.
+    #[error(transparent)]
+    Data(#[from] ExecutionError),
+    /// A durable migration could not be verified or published.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Publication may have completed. Check which schema opens after recovery.
+    #[error("the schema migration outcome is unknown: {0}")]
+    OutcomeUnknown(#[source] StorageError),
 }
 
 /// Failure resolving a persistent database location.
@@ -150,6 +180,9 @@ pub enum ForkError {
 #[derive(Clone, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageError {
+    /// The application's schema lock body differs from its validated descriptor.
+    #[error("invalid application schema history body")]
+    InvalidSchemaHistory,
     /// Another handle or process owns the store.
     #[error("the database is in use. Close its current owner before reopening")]
     InUse,

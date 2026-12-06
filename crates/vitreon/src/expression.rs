@@ -7,12 +7,16 @@ use std::{
 };
 
 use crate::{
-    EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, Number, Numeric, Params,
-    Predicate, PrepareError, Scalar, ScalarValue, Table,
+    EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, HistoricalRow, Number,
+    Numeric, Params, Predicate, PrepareError, Scalar, ScalarValue, Table,
     numeric::{self, Arithmetic},
     persistent_scalar,
-    schema::Invariant,
+    schema::{Invariant, logical_name},
 };
+
+mod check;
+use check::CheckArgument;
+pub(crate) use check::{CheckProgram, SchemaExpression};
 
 /// A typed reference to a column from table `T` with scalar type `V`.
 pub struct Column<T, V> {
@@ -181,16 +185,24 @@ type Evaluate<V> = dyn Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError>
 /// A typed scalar expression over a row and its bound parameters.
 pub struct Expr<T, V> {
     pub(crate) evaluate: Arc<Evaluate<V>>,
-    pub(crate) fingerprint: Option<[u8; 32]>,
+    pub(crate) fingerprints: Option<Fingerprints>,
+    pub(crate) check_columns: Vec<&'static str>,
     pub(crate) layouts: Vec<TypeId>,
     row: Invariant<T>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Fingerprints {
+    pub(crate) legacy: [u8; 32],
+    pub(crate) logical: Arc<SchemaExpression>,
 }
 
 impl<T, V> Clone for Expr<T, V> {
     fn clone(&self) -> Self {
         Self {
             evaluate: self.evaluate.clone(),
-            fingerprint: self.fingerprint,
+            fingerprints: self.fingerprints.clone(),
+            check_columns: self.check_columns.clone(),
             layouts: self.layouts.clone(),
             row: PhantomData,
         }
@@ -219,29 +231,51 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         };
         Self {
             evaluate: Arc::new(evaluate),
-            fingerprint: None,
+            fingerprints: None,
+            check_columns: Vec::new(),
             layouts,
             row: PhantomData,
         }
     }
 
-    fn describe(
+    fn describe(self, operation: &'static str, operands: &[Option<Fingerprints>]) -> Self {
+        self.describe_with(operation, operands, (), CheckArgument::None)
+    }
+
+    fn describe_with(
         mut self,
         operation: &'static str,
-        operands: &[Option<[u8; 32]>],
+        operands: &[Option<Fingerprints>],
         argument: impl serde::Serialize,
+        logical_argument: CheckArgument,
     ) -> Self {
         // Fixed-size child digests preserve tree structure independently of
         // compiler identities, closure addresses and expression depth.
         if operands.iter().all(Option::is_some) {
+            let legacy_operands: Vec<_> = operands
+                .iter()
+                .map(|operand| operand.as_ref().map(|ids| ids.legacy))
+                .collect();
             let bytes = serde_json::to_vec(&(
                 operation,
-                operands,
+                legacy_operands,
                 persistent_scalar::scalar_type::<V>(),
                 argument,
             ))
             .expect("expression descriptors contain only serializable values");
-            self.fingerprint = Some(*blake3::hash(&bytes).as_bytes());
+            self.fingerprints = Some(Fingerprints {
+                legacy: *blake3::hash(&bytes).as_bytes(),
+                logical: Arc::new(SchemaExpression {
+                    operation,
+                    operands: operands
+                        .iter()
+                        .flatten()
+                        .map(|operand| operand.logical.clone())
+                        .collect(),
+                    scalar: persistent_scalar::scalar_type::<V>(),
+                    argument: logical_argument,
+                }),
+            });
         }
         self
     }
@@ -249,7 +283,12 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
     /// Construct a typed literal.
     pub fn literal(value: V) -> Self {
         let stored = persistent_scalar::encode(&value);
-        Self::new(Vec::new(), move |_, _| Ok(value.clone())).describe("literal", &[], stored)
+        Self::new(Vec::new(), move |_, _| Ok(value.clone())).describe_with(
+            "literal",
+            &[],
+            &stored,
+            CheckArgument::Literal(stored.clone()),
+        )
     }
 
     pub(crate) fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
@@ -269,11 +308,13 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         name: &'static str,
         f: impl Fn(V) -> Result<R, ExecutionError> + Send + Sync + 'static,
     ) -> Expr<T, R> {
-        let operands = [self.fingerprint];
+        let operands = [self.fingerprints];
+        let columns = self.check_columns;
         Expr::new(self.layouts, move |row, params| {
             f((self.evaluate)(row, params)?)
         })
-        .describe(name, &operands, ())
+        .describe(name, &operands)
+        .with_check_columns(columns)
     }
 
     fn combine<R: ScalarValue>(
@@ -283,14 +324,27 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         eval: impl Fn(V, V) -> Result<R, ExecutionError> + Send + Sync + 'static,
     ) -> Expr<T, R> {
         let rhs = rhs.into_expr();
-        let operands = [self.fingerprint, rhs.fingerprint];
+        let operands = [self.fingerprints, rhs.fingerprints];
+        let columns = self
+            .check_columns
+            .into_iter()
+            .chain(rhs.check_columns)
+            .collect();
         let layouts = self.layouts.into_iter().chain(rhs.layouts).collect();
         Expr::new(layouts, move |row, params| {
             let left = (self.evaluate)(row, params)?;
             let right = (rhs.evaluate)(row, params)?;
             eval(left, right)
         })
-        .describe(name, &operands, ())
+        .describe(name, &operands)
+        .with_check_columns(columns)
+    }
+
+    fn with_check_columns(mut self, mut columns: Vec<&'static str>) -> Self {
+        columns.sort_unstable();
+        columns.dedup();
+        self.check_columns = columns;
+        self
     }
 
     fn compare<C>(
@@ -404,7 +458,12 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
 
     fn logical(self, rhs: impl IntoExpr<T, P>, decisive: bool) -> Self {
         let rhs = rhs.into_expr();
-        let operands = [self.fingerprint, rhs.fingerprint];
+        let operands = [self.fingerprints, rhs.fingerprints];
+        let columns = self
+            .check_columns
+            .into_iter()
+            .chain(rhs.check_columns)
+            .collect();
         let layouts = self.layouts.into_iter().chain(rhs.layouts).collect();
         Self::new(layouts, move |row, params| {
             let lhs = (self.evaluate)(row, params)?.__into_truth();
@@ -419,7 +478,8 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
             };
             Ok(P::__truth(result))
         })
-        .describe(if decisive { "or" } else { "and" }, &operands, ())
+        .describe(if decisive { "or" } else { "and" }, &operands)
+        .with_check_columns(columns)
     }
 
     /// Evaluate only the selected branch. FALSE and UNKNOWN select `otherwise`.
@@ -431,10 +491,16 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
         let when_true = when_true.into_expr();
         let otherwise = otherwise.into_expr();
         let operands = [
-            self.fingerprint,
-            when_true.fingerprint,
-            otherwise.fingerprint,
+            self.fingerprints,
+            when_true.fingerprints,
+            otherwise.fingerprints,
         ];
+        let columns = self
+            .check_columns
+            .into_iter()
+            .chain(when_true.check_columns)
+            .chain(otherwise.check_columns)
+            .collect();
         let layouts = self
             .layouts
             .into_iter()
@@ -448,7 +514,8 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
                 (otherwise.evaluate)(row, params)
             }
         })
-        .describe("case", &operands, ())
+        .describe("case", &operands)
+        .with_check_columns(columns)
     }
 
     pub(crate) fn predicate(self) -> Expr<T, Option<bool>> {
@@ -532,11 +599,23 @@ impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
 
 impl<T: Table, V: ScalarValue> From<Column<T, V>> for Expr<T, V> {
     fn from(column: Column<T, V>) -> Self {
-        Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone())).describe(
-            "column",
-            &[],
-            (column.index, column.name),
-        )
+        Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone()))
+            .describe_with(
+                "column",
+                &[],
+                (column.index, column.name),
+                CheckArgument::Column(logical_name(column.name).to_owned()),
+            )
+            .with_check_columns(vec![column.name])
+    }
+}
+
+impl<V: ScalarValue> Expr<HistoricalRow, V> {
+    pub(crate) fn historical_column(name: String) -> Self {
+        Self::new(Vec::new(), |_, _| {
+            unreachable!("historical columns describe a CHECK")
+        })
+        .describe_with("column", &[], &name, CheckArgument::Column(name.clone()))
     }
 }
 
