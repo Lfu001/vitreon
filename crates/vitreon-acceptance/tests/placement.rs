@@ -295,7 +295,12 @@ fn managed_workflows_child() {
 fn child(test: &str, sandbox: &Path) -> Command {
     let mut child = Command::new(env::current_exe().unwrap());
     child
-        .args(["--ignored", "--exact", test, "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            &format!("placement::{test}"),
+            "--nocapture",
+        ])
         .env("VITREON_PLACEMENT_TEST_ROOT", sandbox);
     child
 }

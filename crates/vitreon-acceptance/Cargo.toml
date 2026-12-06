@@ -6,37 +6,13 @@ publish = false
 autotests = false
 
 [dev-dependencies]
-futures = { version = "0.3", default-features = false, features = ["executor"] }
 db = { package = "vitreon", path = "../vitreon" }
-tempfile = "3"
+futures = { workspace = true, features = ["executor"] }
+tempfile.workspace = true
 
 [features]
 fault-injection = ["db/fault-injection"]
 
 [[test]]
-name = "typed_operations"
-path = "tests/typed_operations.rs"
-
-[[test]]
-name = "relational"
-path = "tests/relational.rs"
-
-[[test]]
-name = "transaction_retries"
-path = "tests/transaction_retries.rs"
-
-[[test]]
-name = "concurrency"
-path = "tests/concurrency.rs"
-
-[[test]]
-name = "result_streams"
-path = "tests/result_streams.rs"
-
-[[test]]
-name = "durability"
-path = "tests/durability.rs"
-
-[[test]]
-name = "placement"
-path = "tests/placement.rs"
+name = "acceptance"
+path = "tests/acceptance.rs"

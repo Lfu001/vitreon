@@ -218,7 +218,7 @@ fn evidence(path: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
 fn child(root: &Path, fault: Option<&str>) -> RequestId {
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", "persistent_child", "--ignored"])
+        .args(["--exact", "durability::persistent_child", "--ignored"])
         .env("VITREON_TEST_ROOT", root)
         .env_remove("VITREON_TEST_FAULT");
     if let Some(fault) = fault {

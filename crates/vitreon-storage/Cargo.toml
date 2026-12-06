@@ -1,22 +1,22 @@
 [package]
 name = "vitreon-storage"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 
 [features]
 fault-injection = []
 
 [dependencies]
-blake3 = "1.8"
+blake3.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-libc = "0.2"
-getrandom = "0.4"
-rustix = { version = "1.1", features = ["fs"] }
+getrandom.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [[test]]
 name = "recovery"
