@@ -126,6 +126,9 @@ impl<S> Transaction<S> {
     /// Dropping an in-progress submission aborts the transaction and releases
     /// locks. Execution failure also aborts the transaction and discards every
     /// staged write.
+    /// A wait cycle can abort with [ExecutionError::Deadlock]. A buffer
+    /// from a different transaction returns [SubmitError::WrongTransaction]
+    /// before executing commands.
     /// [`submit_batched`](Self::submit_batched) reports batched work limits
     /// and stream cancellation directly.
     pub async fn submit(&mut self, buffer: CommandBuffer) -> Result<(), SubmitError> {
@@ -211,6 +214,7 @@ impl<S> Transaction<S> {
     /// The rows describe the attempt at that command's position in the submitted
     /// sequence. If a later conflict prevents commit, begin a fresh transaction
     /// and repeat the read and any application decisions that depended on it.
+    /// A rejected ticket returns [ReadError::Ticket] without disabling replay.
     pub async fn readback<R: Send + Sync + 'static>(
         &mut self,
         ticket: ReadTicket<R>,
@@ -233,7 +237,10 @@ impl<S> Transaction<S> {
     /// Open the stream for a submitted batched read.
     ///
     /// Opening a stream disables automatic replay. The stream holds the
-    /// transaction borrow until it is consumed or dropped.
+    /// transaction borrow until it is consumed or dropped. Dropping the
+    /// stream before observing its end aborts the transaction. Even after
+    /// the last nonempty batch, fetch again until [BatchedRows::try_next_batch]
+    /// returns `Ok(None)`. See [crate::Database::backup] for a complete example.
     pub async fn readback_batched<R: Send + Sync + 'static>(
         &mut self,
         ticket: BatchedReadTicket<R>,
@@ -287,6 +294,12 @@ impl<S> Transaction<S> {
     /// writes and releases its locks. Once persistent publication starts it
     /// runs to completion without another await point. Save the request ID
     /// before waiting if the response may be lost.
+    ///
+    /// [CommitError::NotCommitted] reports a known abort. An
+    /// [AbortCause::Conflict] requires a fresh transaction after readback.
+    /// For [CommitError::OutcomeUnknown], check [crate::Database::request_status]
+    /// before considering a retry.
+    ///
     /// [`commit_batched`](Self::commit_batched) reports batched work limits
     /// and stream cancellation directly.
     pub async fn commit(self) -> Result<Committed, CommitError> {
@@ -668,7 +681,9 @@ pub struct CommandEncoder<S> {
 impl<S> CommandEncoder<S> {
     /// Record a bound read and return the ticket for its rows.
     ///
-    /// A prepared write cannot be recorded with this method.
+    /// See [crate::Database] for an example using a projection. Use
+    /// [Self::write] for an insert. It produces a committed output, so
+    /// Rust rejects the following attempt to read rows from it.
     ///
     /// ```compile_fail,E0277
     /// use vitreon::{Bound, CommandEncoder, Insert};
@@ -760,6 +775,10 @@ impl<S> CommandEncoder<S> {
     /// Record a bound write and return the ticket for its committed output.
     ///
     /// The command remains recorded if its ticket is discarded.
+    /// Resolve a retained ticket with [Committed::output]. Ordinary inserts,
+    /// upserts, updates and deletes return a `u64` row count. Updates count
+    /// matched rows. An [identity insert](crate::IdentityInsert) returns
+    /// the generated `i64` key.
     pub fn write<P: Params, O: WriteOperation>(
         &mut self,
         bound: Bound<S, P, O>,

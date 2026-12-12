@@ -102,7 +102,22 @@ impl<V: Scalar> ScalarValue for Option<V> {
 /// Construct it with [`F64::new`] before binding or storing it. Arithmetic
 /// requires an exact binary64 result and reports division by zero or overflow.
 ///
-/// ```compile_fail
+/// ```
+/// use vitreon::{ExecutionError, F64, Params};
+///
+/// #[derive(Params)]
+/// struct Input { value: F64 }
+///
+/// let input = Input { value: F64::new(0.5)? };
+/// assert_eq!(input.value.get(), 0.5);
+/// assert_eq!(F64::new(f64::NAN), Err(ExecutionError::NonFiniteFloat));
+/// # Ok::<(), ExecutionError>(())
+/// ```
+///
+/// A raw `f64` can contain non-finite values, so the following parameter
+/// declaration fails to compile.
+///
+/// ```compile_fail,E0277
 /// #[derive(vitreon::Params)]
 /// struct Input { value: f64 }
 /// ```

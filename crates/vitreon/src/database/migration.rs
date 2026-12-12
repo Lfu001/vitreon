@@ -202,6 +202,24 @@ impl Store {
 /// database already has an owner in this process. Open a closed target with
 /// [`Self::open`] to recover and inspect a request without knowing the schema
 /// that was published.
+///
+/// # Migrate an open database
+///
+/// 1. Build a [MigrationPlan] from the current [SchemaHistory]. Add each
+///    direct successor with [MigrationPlan::then] or use
+///    [MigrationPlan::then_with] to supply its registered transforms.
+/// 2. Call [Database::admin] on a writable handle. Save the token from
+///    [Self::request] durably before passing it and the plan to [Self::migrate].
+/// 3. If the response is lost, check [Self::status] with the saved token.
+///    After a storage stop, release the owner and use [Self::open] first.
+///    Retry the original plan and token only for [MigrationStatus::NotApplied].
+///    Wait for [MigrationStatus::Pending]. For [MigrationStatus::Mismatch],
+///    check the database identity and history interval.
+/// 4. [MigrationStatus::Reached] means the destination or a successor is
+///    current. Check its `recorded` field to distinguish a recorded completion
+///    of this request. Use [Self::typed] with the current schema and prepare
+///    new pipelines. Older handles can fail to begin or prepare after a
+///    schema change.
 #[derive(Clone)]
 pub struct Admin {
     pub(super) store: Arc<Store>,

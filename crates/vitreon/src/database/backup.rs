@@ -150,6 +150,21 @@ impl<S: Schema> Database<S> {
     /// Back up the active persistent publication through this database's owner.
     ///
     /// See [Admin::backup] for the durability and resource guarantees.
+    ///
+    /// # Restore a backup and check the rows
+    ///
+    /// On macOS or Linux, run `cargo run -p vitreon --example backup` from
+    /// the workspace root. This example uses `tempfile` for a disposable
+    /// directory on [local storage](Target::path) and the `futures` executor.
+    /// It reopens the source to check a write, takes a backup through a
+    /// read-only handle and verifies the restored data in two batches.
+    /// The final fetch must confirm normal completion even when the last
+    /// batch was shorter than the requested size.
+    ///
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), doc = "```")]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), doc = "```no_run")]
+    #[doc = include_str!("../../examples/backup.rs")]
+    /// ```
     pub async fn backup(
         &self,
         destination: impl AsRef<Path>,

@@ -625,7 +625,9 @@ impl<T: 'static, V: Number> Expr<T, V> {
 ///
 /// Convert a value to an expression of its existing type. Use [`Expr::cast`]
 /// for checked numeric conversions or [`Expr::nullable`] to lift a value
-/// into a nullable expression.
+/// into a nullable expression. For example, `Item::update().set(Item::quantity, 5_i32)`
+/// can update an `i32` column. Rust rejects the following implicit narrowing
+/// from `i64` to `i32`.
 ///
 /// ```compile_fail,E0277
 /// use vitreon::Table;

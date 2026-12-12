@@ -9,6 +9,11 @@ use crate::StorageError;
 /// formats support read-write access. Creation uses `V2`. Ordinary writes,
 /// schema migrations, backups, and restores preserve the established format.
 /// Use [crate::Admin::upgrade_storage_format] to explicitly upgrade `V1`.
+///
+/// An unknown catalog generation returns [StorageError::UnsupportedCatalogFormat].
+/// Unknown required features prevent all opens. Unknown optional features
+/// permit read-only access, including backup. A writable open rejects either
+/// kind with [StorageError::UnsupportedFeature].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 #[repr(u32)]

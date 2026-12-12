@@ -13,16 +13,36 @@ use syn::{
     Data, DeriveInput, Error, Field, Fields, FieldsNamed, Result, ext::IdentExt, parse_macro_input,
 };
 
+/// Define a table from a concrete struct with named scalar fields.
+///
+/// Mark each component of the primary key with `#[vitreon(primary_key)]`.
+/// The derive adds `select`, `insert`, `update`, and `columns` methods.
+/// Access a column as `Item::columns().id` or use `Item::id` when its name
+/// is distinct from `columns`, `insert`, `layout`, `select`, and `update`.
+/// Column references have the same visibility as their fields.
 #[proc_macro_derive(Table, attributes(vitreon))]
 pub fn table(input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input), expand_table)
 }
 
+/// Declare a database schema on a concrete struct with named table fields.
+///
+/// Field names identify persistent tables. Each persistent table needs a
+/// distinct Rust type. Use `#[vitreon(constraints = rules)]` with a function
+/// `fn rules() -> Constraints` to declare additional keys and checks.
+/// For a versioned schema, use `#[vitreon(history = history)]` with
+/// `fn history() -> &'static SchemaHistory`.
 #[proc_macro_derive(Schema, attributes(vitreon))]
 pub fn schema(input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input), expand_schema)
 }
 
+/// Define pipeline inputs on a concrete struct with named scalar fields.
+///
+/// Call `Input::layout()` for the parameter layout of an input type `Input`.
+/// Use `layout.slots().field` to refer to a field in an expression and bind
+/// an `Input` value to the prepared pipeline. Derive both `Table` and `Params`
+/// to insert a row with `Item::insert().values(layout.slots())`.
 #[proc_macro_derive(Params)]
 pub fn params(input: TokenStream) -> TokenStream {
     expand(parse_macro_input!(input), expand_params)

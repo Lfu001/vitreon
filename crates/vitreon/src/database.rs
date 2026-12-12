@@ -28,25 +28,19 @@ use migration::{SchemaAdmission, SchemaBinding};
 
 /// A database handle whose table set is defined by `S`.
 ///
-/// The schema type is fixed when opening or creating the database.
+/// Creating or opening a database fixes its schema type. Clone the handle to
+/// share the same database and access mode.
 ///
-/// ```compile_fail
-/// use std::{any::TypeId, marker::PhantomData};
-/// use vitreon::{Database, Schema};
+/// # Insert a row and read it back
 ///
-/// struct TypedSchema<T>(PhantomData<T>);
+/// Run `cargo run -p vitreon --example stock` from the workspace root.
+/// The example uses the `futures` executor and a fresh [temporary target](Target::temporary).
+/// The query sees the insert because it follows it in the same buffer.
+/// Read the row before committing and use the write ticket afterwards
+/// to check how many rows the committed insert affected.
 ///
-/// impl<T: Send + Sync + 'static> Schema for TypedSchema<T> {
-///     fn __table_ids() -> &'static [TypeId] {
-///         &[]
-///     }
-/// }
-///
-/// fn replace_schema(
-///     db: Database<TypedSchema<fn(&u8)>>,
-/// ) -> Database<TypedSchema<fn(&'static u8)>> {
-///     db
-/// }
+/// ```
+#[doc = include_str!("../examples/stock.rs")]
 /// ```
 pub struct Database<S> {
     store: Arc<Store>,
@@ -81,7 +75,12 @@ impl Admin {
 }
 
 impl<S: Schema> Database<S> {
-    /// Create an empty database. Fails if the target already contains one.
+    /// Create an empty database and return a writable handle.
+    ///
+    /// An occupied target returns [CreateError::AlreadyExists]. Invalid
+    /// columns or constraints return [CreateError::InvalidSchema]. Persistent
+    /// creation also checks the complete table layout and any bound history.
+    /// See [Target::path] for placement and durability requirements.
     pub async fn create(target: &Target) -> Result<Self, CreateError> {
         let store = match &target.0 {
             Location::Temporary(slot) => {
@@ -113,11 +112,27 @@ impl<S: Schema> Database<S> {
     }
 
     /// Open an existing database, checking that its schema matches `S`.
+    ///
+    /// A missing database returns [OpenError::NotFound]. Temporary databases
+    /// require the same Rust schema type. Persistent databases require a
+    /// matching logical schema and, if versioned, the same lineage and
+    /// history point. Opening can finish storage recovery but never migrates
+    /// the schema or upgrades the [storage format](crate::StorageFormat).
+    ///
+    /// A persistent open takes exclusive ownership, even for readers.
+    /// Another open returns [StorageError::InUse] through [OpenError::Storage].
+    /// Clone the handle to share it. Release all handles and transactions
+    /// and let background work finish before opening the target again.
     pub async fn open(target: &Target) -> Result<Self, OpenError> {
         Self::open_with_access(target, false)
     }
 
     /// Open an existing database for reading, checking that its schema matches `S`.
+    ///
+    /// The ownership and schema checks of [Self::open] still apply. If the
+    /// database needs [write recovery](StorageError::RecoveryRequired), use
+    /// [Self::open] to finish it first. Recording writes or locking reads on
+    /// this handle fails with [crate::RecordError::ReadOnly].
     pub async fn open_read_only(target: &Target) -> Result<Self, OpenError> {
         Self::open_with_access(target, true)
     }
@@ -276,6 +291,12 @@ impl<S: Schema> Database<S> {
     }
 
     /// Validate a logical pipeline for this database and prepare it for binding.
+    ///
+    /// Returns a reusable [Prepared] on success. [PrepareError] identifies
+    /// tables outside the schema, incompatible parameter layouts and invalid
+    /// operations. Recording a bound operation on a different database fails
+    /// with [crate::RecordError::WrongDatabase]. Prepare the pipeline again
+    /// after reopening a persistent target.
     pub async fn prepare<P: Params, O: Operation>(
         &self,
         pipeline: &Pipeline<S, P, O>,
@@ -311,6 +332,10 @@ impl<S: Schema> Database<S> {
     }
 
     /// Begin a serializable transaction using the default [`RetryPolicy`].
+    ///
+    /// The transaction inherits the handle's access mode. A migration can
+    /// invalidate the handle and return [BeginError::SchemaChanged]. In that
+    /// case use [Admin::typed] to bind the current schema.
     pub async fn begin(&self) -> Result<Transaction<S>, BeginError> {
         self.begin_with_retry_policy(RetryPolicy::default()).await
     }
@@ -328,6 +353,24 @@ impl<S: Schema> Database<S> {
     /// After an unknown outcome, drop all handles and transactions for the
     /// stopped database, reopen it read-write if recovery is needed, and
     /// query the original ID. An error leaves the outcome unresolved.
+    ///
+    /// # Resolve a lost write response
+    ///
+    /// Before awaiting [commit](Transaction::commit), save the
+    /// [request ID](Transaction::request_id) with the logical inputs in
+    /// durable application storage. Recover the ID with [RequestId::from_bytes]
+    /// and check it on the original database. A fork or restore has a new
+    /// request namespace.
+    ///
+    /// | Status | Action |
+    /// | --- | --- |
+    /// | [RequestStatus::Committed] | The write took effect. Query the data if you need its results. |
+    /// | [RequestStatus::Pending] | Wait for the active transaction and check again. |
+    /// | [RequestStatus::NotCommitted] | Retry the same logical write with [Self::begin_with_request]. |
+    ///
+    /// A status check does not reserve the ID. Another caller could acquire
+    /// it first. Handle [BeginError::RequestPending] or [BeginError::AlreadyCommitted]
+    /// by checking again. Transactions with only reads publish no completion record.
     pub async fn request_status(
         &self,
         request: RequestId,

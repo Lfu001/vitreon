@@ -6,6 +6,11 @@ use std::{
 use crate::{StorageError, TargetError, database::Store};
 
 /// The location and lifetime of an embedded database.
+///
+/// Selecting a target does not create a database. Pass it to
+/// [crate::Database::create] or [crate::Database::open]. Managed database
+/// names and project IDs accept 1 to 64 lowercase ASCII letters, digits,
+/// hyphens or underscores, starting with a letter or digit.
 #[derive(Clone)]
 pub struct Target(pub(crate) Location);
 
@@ -35,6 +40,13 @@ impl Target {
     /// existing target. Use a supported local filesystem with atomic replacement
     /// and effective persistence barriers. Persistent storage is implemented on
     /// macOS and Linux. Use a path without symbolic links or parent components.
+    ///
+    /// The device must honor cache flushes. Successfully opening a path
+    /// does not verify that the filesystem and device provide these guarantees.
+    /// Use a trusted parent and keep database directories and files private
+    /// to the owning user (created with modes `0700` and `0600` respectively).
+    /// Broader group or other access can cause [StorageError::PermissionDenied].
+    /// Standard [StorageError] formatting omits paths and OS error details.
     pub fn path(path: impl Into<PathBuf>) -> Self {
         Self(Location::Path(path.into()))
     }

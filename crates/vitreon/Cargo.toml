@@ -15,6 +15,10 @@ thiserror.workspace = true
 vitreon-derive.workspace = true
 vitreon-storage.workspace = true
 
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }
+tempfile.workspace = true
+
 [features]
 fault-injection = ["vitreon-storage/fault-injection"]
 

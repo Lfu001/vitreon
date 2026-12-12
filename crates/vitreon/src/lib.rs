@@ -1,5 +1,15 @@
 //! Embedded relational operations with typed Rust schemas, parameters, and results.
 //!
+//! # Choose a workflow
+//!
+//! - [Insert a row and read it back](Database) in a temporary database.
+//! - [Read results in batches](CommandEncoder::read_batched) with a work limit.
+//! - [Resolve a lost write response](Database::request_status) before retrying.
+//! - [Migrate an open database](Admin) through a verified [SchemaHistory].
+//! - [Back up a database and check restored rows](Database::backup).
+//!
+//! # Run a transaction
+//!
 //! Define a schema with [`Schema`], assemble a [`Pipeline`] and prepare it on a
 //! [`Database`]. Bind input values, record the bound operation in a
 //! [`CommandEncoder`], and submit its command buffer to a [`Transaction`].
@@ -14,25 +24,38 @@
 //! accumulated rows. [`Batch::try_from_iter`] limits the input to one
 //! atomic batch insert or upsert.
 //!
+//! # Conflicts and locks
+//!
 //! Transactions are serializable. A conflicting attempt can be retried with
 //! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
-//! After successful [`Transaction::readback`], the application owns any retry.
+//! After successfully opening either kind of readback stream, the application
+//! owns any retry.
 //! Databases validate dependencies at table granularity, including
 //! empty reads, [indexed lookups](Query::lookup), and both sides of foreign
 //! keys. A change elsewhere in a table on which the transaction depends can
 //! cause it to retry.
 //!
-//! [Target::path] creates or opens a persistent database on supported local
-//! storage. A successful write commit survives an abnormal process or system
-//! shutdown, including power loss under the target's operating conditions.
-//! Save the transaction's [RequestId] before awaiting commit. If the response
-//! is lost, reopen the database and check [Database::request_status] before
-//! repeating a request. A read-only open reports when write recovery is needed.
-//!
 //! [`Select::for_update`] acquires row locks for transactions that need to
 //! coordinate competing updates. [`InsertBuilder::generated_identity`]
 //! reserves a primary key once per executed command and reuses it across
 //! attempts. Aborted transactions can leave gaps in the generated keys.
+//!
+//! # Persistent storage and recovery
+//!
+//! Pass the result of [Target::path] to [Database::create] or [Database::open] on
+//! supported local storage. A successful write commit survives an abnormal
+//! process or system shutdown, including power loss under the target's
+//! operating conditions. Save the transaction's [RequestId] before awaiting
+//! commit. If the response is lost, check [Database::request_status] before
+//! repeating a request. A read-only open reports when write recovery is needed.
+//!
+//! A clean open checks publication metadata and the catalog. Reads verify
+//! the pages and rows they access. If a read detects [corruption](StorageError::Corruption),
+//! the store stops. Preserve the files for diagnosis. Vitreon does not
+//! silently fall back to a previous snapshot. A write commit publishes a
+//! complete database image, so memory and write volume grow with database size.
+//!
+//! # Query and modify rows
 //!
 //! Queries use Rust's `Option<T>` for nullable columns and choose a null order
 //! for each nullable sort term. Use an explicit sort and enough tie-breakers
@@ -48,6 +71,10 @@
 //! An insert, update, delete, or upsert validates its completed set of changes.
 //! A failed expression or constraint aborts the transaction, including earlier
 //! submitted writes. Declare constraints on the schema with [`Constraints`].
+//!
+//! This pipeline selects the first 20 items below a threshold. A missing
+//! quantity makes the comparison unknown, so the filter excludes that row.
+//! The item ID breaks ties between equal quantities.
 //!
 //! ```
 //! use vitreon::{Nulls, Params, Pipeline, PipelineDescriptor, Schema, Table};

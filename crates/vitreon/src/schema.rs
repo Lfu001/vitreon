@@ -5,14 +5,35 @@ use crate::{
     SchemaError, SchemaHistory, StoredColumn, StoredTable,
 };
 
-// These types use exact identities at runtime, so their type parameters cannot be coerced.
+/// Preserve the exact type identity used by runtime checks. For example,
+/// a database cannot change schema through function pointer subtyping,
+/// even though a function accepting any borrow can accept a static one.
+///
+/// ```compile_fail,E0308
+/// use std::{any::TypeId, marker::PhantomData};
+/// use vitreon::{Database, Schema};
+///
+/// struct TypedSchema<T>(PhantomData<T>);
+///
+/// impl<T: Send + Sync + 'static> Schema for TypedSchema<T> {
+///     fn __table_ids() -> &'static [TypeId] {
+///         &[]
+///     }
+/// }
+///
+/// fn replace_schema(
+///     db: Database<TypedSchema<fn(&u8)>>,
+/// ) -> Database<TypedSchema<fn(&'static u8)>> {
+///     db
+/// }
+/// ```
 pub(crate) type Invariant<T> = PhantomData<fn(T) -> T>;
 
 pub(crate) fn logical_name(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
-/// A database's table set. Implement with [`derive(Schema)`](crate::Schema)
+/// A database's table set. Implement with [`derive(Schema)`](derive@crate::Schema)
 /// on a concrete struct whose field types implement [`Table`].
 ///
 /// Use `#[vitreon(constraints = function)]` to register additional constraints.
@@ -44,7 +65,7 @@ pub trait Schema: Send + Sync + 'static {
     }
 }
 
-/// A row type. Implement with [`derive(Table)`](crate::Table) on a concrete
+/// A row type. Implement with [`derive(Table)`](derive@crate::Table) on a concrete
 /// struct with named scalar fields. Mark primary key columns with
 /// `#[vitreon(primary_key)]`.
 ///
@@ -101,7 +122,7 @@ pub const fn __table_id<T: Table>() -> TypeId {
     TypeId::of::<T>()
 }
 
-/// The named inputs of a pipeline. Implement with [`derive(Params)`](crate::Params)
+/// The named inputs of a pipeline. Implement with [`derive(Params)`](derive@crate::Params)
 /// on a concrete struct with scalar fields. Use `()` for a pipeline with no inputs.
 pub trait Params: Sized + Send + Sync + 'static {
     /// Parameter references with the same names and scalar types as the inputs.
@@ -148,18 +169,22 @@ impl Params for () {
 impl<V: ScalarValue> Params for V {
     type Slots = Param<V>;
 
+    #[doc(hidden)]
     fn __slots() -> Self::Slots {
         Param::__new::<Self>(0)
     }
 
+    #[doc(hidden)]
     fn __invalid_type() -> Option<&'static str> {
         (!V::__VALID_TYPE).then_some("value")
     }
 
+    #[doc(hidden)]
     fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
         Some(vec![crate::StoredColumn::__new::<V>("value")])
     }
 
+    #[doc(hidden)]
     fn __encode_params(&self) -> Result<EncodedParams, BindError> {
         Ok(EncodedParams::Scalars(vec![EncodedScalar::new(
             self.clone(),

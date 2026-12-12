@@ -26,9 +26,11 @@ pub trait Number: ScalarValue<Value: Numeric> {
 
 impl<N: Numeric> Number for N {
     type With<M: Numeric> = M;
+    #[doc(hidden)]
     fn __with<M: Numeric>(value: Option<M>) -> M {
         value.expect("non-null operand")
     }
+    #[doc(hidden)]
     fn __number(value: Option<N>) -> N {
         value.expect("non-null operand")
     }
