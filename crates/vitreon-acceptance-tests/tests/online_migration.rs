@@ -5,7 +5,7 @@ use db::{
     MigrationStatus, Operation, ParamLayout, Params, Pipeline, PipelineDescriptor, Prepared,
     Schema, SchemaHistory, StreamOptions, SubmitError, Table, Target, Transaction, Uuid,
 };
-use futures::executor::block_on;
+use futures::{FutureExt, executor::block_on};
 
 #[derive(Table)]
 struct StockV1 {
@@ -291,7 +291,7 @@ struct StockUpdate {
 
 fn scale(
     reversed: bool,
-    on_entry: impl Fn() -> Result<(), db::TransformError>
+    after_writes: impl Fn() -> Result<(), db::TransformError>
     + std::panic::RefUnwindSafe
     + Send
     + Sync
@@ -326,7 +326,6 @@ fn scale(
     });
     let output = declaration.output(&update).unwrap();
     declaration.finish(move |context| {
-        on_entry()?;
         let mut counts = context.rows(&count)?;
         let expected = counts.try_next()?.expect("one ungrouped aggregate");
         assert_eq!(counts.try_next()?, None);
@@ -344,7 +343,7 @@ fn scale(
             seen += 1;
         }
         assert_eq!(seen, expected);
-        Ok(())
+        after_writes()
     })
 }
 
@@ -358,6 +357,193 @@ async fn seed_stock(db: &Database<V1>, quantity: i64) {
     )
     .await;
     tx.commit().await.unwrap();
+}
+
+#[test]
+fn row_lock_and_migration_wait_cycle_aborts_only_the_migration() {
+    block_on(row_lock_cycle(false));
+}
+
+#[test]
+fn migration_cycle_follows_the_preceding_waiter_after_lock_handoff() {
+    block_on(row_lock_cycle(true));
+}
+
+// Pending status alone does not imply that the worker has closed admission.
+// A transaction already using stock keeps the gate closed once observed.
+async fn wait_for_stock_gate(db: &Database<V1>) {
+    let stock = prepare(db, StockV1::select(StockV1::quantity)).await;
+    let start = std::time::Instant::now();
+    loop {
+        let mut probe = db.begin().await.unwrap();
+        if read(&mut probe, &stock, ()).now_or_never().is_none() {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "stock gate never closed"
+        );
+        std::thread::yield_now();
+    }
+}
+
+async fn row_lock_cycle(queued: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = Target::path(dir.path().join("store"));
+    let db = Database::<V1>::create(&target).await.unwrap();
+    seed_stock(&db, 20).await;
+    let insert = prepare(&db, NoteV1::insert().batch()).await;
+    let mut seed = db.begin().await.unwrap();
+    write(
+        &mut seed,
+        &insert,
+        Batch::new(vec![
+            NoteV1 {
+                id: 1,
+                text: "first".into(),
+            },
+            NoteV1 {
+                id: 2,
+                text: "second".into(),
+            },
+        ]),
+    )
+    .await;
+    seed.commit().await.unwrap();
+
+    let stock = prepare(&db, StockV1::select(StockV1::quantity)).await;
+    let lock = prepare(
+        &db,
+        NoteV1::select(NoteV1::id)
+            .filter(NoteV1::id.eq(ParamLayout::<i64>::new().slots()))
+            .for_update(),
+    )
+    .await;
+    let mut existing = db.begin().await.unwrap();
+    assert_eq!(read(&mut existing, &stock, ()).await, [20]);
+    let mut holder = db.begin().await.unwrap();
+    let mut waiting = Box::pin(read(&mut existing, &lock, 1_i64));
+    let last_note = if queued { 2 } else { 1 };
+    assert_eq!(read(&mut holder, &lock, last_note).await, [last_note]);
+    let mut predecessor = if queued {
+        let mut original = db.begin().await.unwrap();
+        assert_eq!(read(&mut original, &lock, 1).await, [1]);
+        let mut predecessor = db.begin().await.unwrap();
+        let mut first = Box::pin(read(&mut predecessor, &lock, 1));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        original.commit().await.unwrap();
+        // The product tracks actual holders and wakes both waiters. Schedule the
+        // first one explicitly so that it owns note 1 while waiting on note 2.
+        assert_eq!(first.now_or_never().unwrap(), [1]);
+        Some(predecessor)
+    } else {
+        None
+    };
+    let mut next = predecessor.as_mut().map(|tx| Box::pin(read(tx, &lock, 2)));
+    if let Some(next) = &mut next {
+        assert!(next.as_mut().now_or_never().is_none());
+    }
+
+    let admin = db.admin();
+    let plan = MigrationPlan::from(history_v1()).then::<V2>().unwrap();
+    let token = admin.request(&plan).await.unwrap();
+    let mut migration = Box::pin(admin.migrate(&plan, &token));
+    assert!(migration.as_mut().now_or_never().is_none());
+    wait_for_stock_gate(&db).await;
+
+    // The cycle runs through existing, the optional predecessor, and holder.
+    assert!(waiting.as_mut().now_or_never().is_none());
+    let mut blocked = Box::pin(read(&mut holder, &stock, ()));
+    assert!(blocked.as_mut().now_or_never().is_none());
+    assert!(matches!(migration.await, Err(MigrationError::Deadlock)));
+    assert_eq!(
+        admin.status(&token).await.unwrap(),
+        MigrationStatus::NotApplied
+    );
+    assert_eq!(blocked.now_or_never().unwrap(), [20]);
+    holder.commit().await.unwrap();
+    if let Some(rows) = next.map(|wait| wait.now_or_never().unwrap()) {
+        assert_eq!(rows, [2]);
+        assert!(waiting.as_mut().now_or_never().is_none());
+    }
+    if let Some(predecessor) = predecessor {
+        predecessor.commit().await.unwrap();
+    }
+    assert_eq!(waiting.now_or_never().unwrap(), [1]);
+    existing.commit().await.unwrap();
+    assert_eq!(
+        admin.migrate(&plan, &token).await.unwrap(),
+        MigrationStatus::Reached { recorded: true }
+    );
+}
+
+#[test]
+fn existing_transaction_reuses_stock_but_a_second_target_closes_a_cycle() {
+    #[derive(Schema)]
+    #[vitreon(history = both_targets)]
+    #[allow(dead_code)]
+    struct BothTargets {
+        stock: StockV2,
+        memos: NoteV2,
+    }
+
+    fn both_targets() -> &'static SchemaHistory {
+        static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
+        HISTORY.get_or_init(|| {
+            Migration::after(history_v1().clone(), 2)
+                .rename_column(StockV1::quantity, "on_hand")
+                .rename_table::<NoteV1>("memos")
+                .finish::<BothTargets>()
+                .unwrap()
+        })
+    }
+
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::path(dir.path().join("store"));
+        let db = Database::<V1>::create(&target).await.unwrap();
+        let insert = prepare(&db, StockV1::insert().batch()).await;
+        let stock = prepare(&db, StockV1::select(StockV1::quantity)).await;
+        let notes = prepare(&db, NoteV1::select(NoteV1::id)).await;
+        let mut tx = db.begin().await.unwrap();
+        write(
+            &mut tx,
+            &insert,
+            Batch::new(vec![StockV1 {
+                id: 1,
+                quantity: 23,
+            }]),
+        )
+        .await;
+        let admin = db.admin();
+        let plan = MigrationPlan::from(history_v1())
+            .then::<BothTargets>()
+            .unwrap();
+        let token = admin.request(&plan).await.unwrap();
+        let mut migration = Box::pin(admin.migrate(&plan, &token));
+        assert!(migration.as_mut().now_or_never().is_none());
+        wait_for_stock_gate(&db).await;
+        assert_eq!(read(&mut tx, &stock, ()).now_or_never().unwrap(), [23]);
+        let mut second = Box::pin(read(&mut tx, &notes, ()));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(matches!(migration.await, Err(MigrationError::Deadlock)));
+        assert_eq!(
+            admin.status(&token).await.unwrap(),
+            MigrationStatus::NotApplied
+        );
+        assert!(second.now_or_never().unwrap().is_empty());
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            admin.migrate(&plan, &token).await.unwrap(),
+            MigrationStatus::Reached { recorded: true }
+        );
+        let current = admin.typed::<BothTargets>().await.unwrap();
+        let stock = prepare(&current, StockV2::select(StockV2::on_hand)).await;
+        let mut inspect = current.begin().await.unwrap();
+        assert_eq!(read(&mut inspect, &stock, ()).await, [23]);
+    });
 }
 
 #[test]
@@ -456,6 +642,63 @@ fn blocked_transform_allows_unrelated_commits_and_publishes_all_versions_togethe
         assert!(read(&mut inspect, &lookup, 20_i64).await.is_empty());
         assert_eq!(read(&mut inspect, &notes, ()).await, ["during migration"]);
         assert_eq!(db.schema_point().unwrap().version(), 3);
+    });
+}
+
+#[test]
+fn panic_after_transform_writes_rolls_back_and_allows_the_same_request_to_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::path(dir.path().join("store"));
+        let db = Database::<V1>::create(&target).await.unwrap();
+        seed_stock(&db, 20).await;
+        let admin = db.admin();
+        let first = AtomicBool::new(true);
+        let callback = scale(false, move || {
+            if first.swap(false, Ordering::Relaxed) {
+                panic!("injected panic after staging the doubled stock");
+            }
+            Ok(())
+        });
+        let plan = MigrationPlan::from(history_v1())
+            .then_with(&[callback])
+            .unwrap()
+            .then::<Checked>()
+            .unwrap();
+        let token = admin.request(&plan).await.unwrap();
+        assert!(matches!(
+            admin.migrate(&plan, &token).await,
+            Err(MigrationError::Transform { name, error: db::TransformError::Panicked })
+                if name == "scale-stock"
+        ));
+        assert_eq!(
+            admin.status(&token).await.unwrap(),
+            MigrationStatus::NotApplied
+        );
+        assert!(matches!(
+            admin.typed::<Scaled>().await,
+            Err(db::OpenError::SchemaMismatch)
+        ));
+        assert!(matches!(
+            admin.typed::<Checked>().await,
+            Err(db::OpenError::SchemaMismatch)
+        ));
+        let stock = prepare(&db, StockV1::select(StockV1::quantity)).await;
+        let mut tx = db.begin().await.unwrap();
+        assert_eq!(read(&mut tx, &stock, ()).now_or_never().unwrap(), [20]);
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            admin.migrate(&plan, &token).await.unwrap(),
+            MigrationStatus::Reached { recorded: true }
+        );
+        drop((admin, db));
+        let current = Database::<Checked>::open(&target).await.unwrap();
+        let stock = prepare(&current, StockV2::select(StockV2::on_hand)).await;
+        let mut inspect = current.begin().await.unwrap();
+        assert_eq!(read(&mut inspect, &stock, ()).await, [40]);
     });
 }
 

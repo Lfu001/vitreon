@@ -174,8 +174,8 @@ fn constraints_v3() -> Constraints {
     Constraints::new().check("positive_stock", Listing::on_hand.ge(0))
 }
 
-fn readd_stock_column(fill: i64) -> Migration {
-    Migration::after(history_v2().clone(), 3)
+fn readd_stock_column(parent: &SchemaHistory, fill: i64) -> Migration {
+    Migration::after(parent.clone(), 3)
         .drop_constraint("positive_stock")
         .drop_column(StockV2::on_hand)
         .add_column(Listing::on_hand, fill)
@@ -189,7 +189,11 @@ fn readd_stock_column(fill: i64) -> Migration {
 
 fn history_v3() -> &'static SchemaHistory {
     static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
-    HISTORY.get_or_init(|| readd_stock_column(7).finish::<ShopV3>().unwrap())
+    HISTORY.get_or_init(|| {
+        readd_stock_column(history_v2(), 7)
+            .finish::<ShopV3>()
+            .unwrap()
+    })
 }
 
 fn mount<S: Schema>(history: &SchemaHistory) -> SchemaHistory {
@@ -211,7 +215,11 @@ struct InvalidFillShop {
 
 fn invalid_fill_history() -> &'static SchemaHistory {
     static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
-    HISTORY.get_or_init(|| readd_stock_column(-1).finish::<InvalidFillShop>().unwrap())
+    HISTORY.get_or_init(|| {
+        readd_stock_column(history_v2(), -1)
+            .finish::<InvalidFillShop>()
+            .unwrap()
+    })
 }
 
 #[derive(Schema)]
@@ -477,6 +485,12 @@ fn history_and_identities_survive_migration_and_process_restart() {
         assert!(db.audit_schema_history().await.unwrap());
         drop(db);
 
+        let lock_path = root.path().join("shop.lock");
+        fs::write(
+            &lock_path,
+            history_v3().initialize_lock::<ShopV3>().unwrap(),
+        )
+        .unwrap();
         let child = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -484,6 +498,10 @@ fn history_and_identities_survive_migration_and_process_restart() {
                 "--nocapture",
             ])
             .env("VITREON_SCHEMA_HISTORY_RESTART_TARGET", &path)
+            .env("VITREON_SCHEMA_HISTORY_LOCK", lock_path)
+            .env("TZ", "Asia/Tokyo")
+            .env("LC_ALL", "C")
+            .current_dir(root.path())
             .output()
             .unwrap();
         assert!(
@@ -553,6 +571,8 @@ fn schema_history_restart_child() {
     let Some(path) = env::var_os("VITREON_SCHEMA_HISTORY_RESTART_TARGET") else {
         return;
     };
+    let expected = fs::read(env::var_os("VITREON_SCHEMA_HISTORY_LOCK").unwrap()).unwrap();
+    assert_eq!(history_v3().initialize_lock::<ShopV3>().unwrap(), expected);
     block_on(async {
         let db = Database::<ShopV3>::open_read_only(&Target::path(path))
             .await
@@ -561,6 +581,117 @@ fn schema_history_restart_child() {
         assert!(db.audit_schema_history().await.unwrap());
         assert_eq!(v3_rows(&db).await, [(1, 7)]);
     });
+}
+
+#[test]
+fn equivalent_declarations_encode_identically() {
+    let expected = history_v1().initialize_lock::<ShopV1>().unwrap();
+    let reordered = SchemaHistory::initial::<EquivalentShop>(LINEAGE, 1).unwrap();
+    assert_eq!(
+        reordered.initialize_lock::<EquivalentShop>().unwrap(),
+        expected
+    );
+    // Pin the product encoding across the root, renames and column replacement.
+    assert_eq!(
+        history_v3().point().history_id(),
+        [
+            5, 5, 142, 54, 63, 227, 58, 119, 111, 176, 87, 96, 110, 65, 201, 65, 244, 1, 164, 201,
+            75, 168, 218, 239, 205, 100, 169, 205, 197, 131, 31, 175
+        ]
+    );
+}
+
+#[test]
+fn identical_column_replacement_on_different_parents_creates_distinct_ids() {
+    #[derive(Schema)]
+    #[vitreon(constraints = constraints_v3, history = alternate_history)]
+    struct AlternateShop {
+        inventory: Listing,
+        locations: Facility,
+    }
+
+    fn alternate_history() -> &'static SchemaHistory {
+        static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
+        HISTORY.get_or_init(|| {
+            readd_stock_column(reordered_history_v2(), 7)
+                .finish::<AlternateShop>()
+                .unwrap()
+        })
+    }
+
+    assert_ne!(
+        history_v3().point().history_id(),
+        alternate_history().point().history_id()
+    );
+    assert_eq!(
+        alternate_history().verify_append(history_v2()),
+        Err(HistoryError::RewrittenHistory)
+    );
+    block_on(async {
+        let root = tempdir().unwrap();
+        let main = Database::<ShopV3>::create(&Target::path(root.path().join("main")))
+            .await
+            .unwrap();
+        let alternate =
+            Database::<AlternateShop>::create(&Target::path(root.path().join("alternate")))
+                .await
+                .unwrap();
+        assert_eq!(
+            main.table_id::<Listing>().unwrap(),
+            alternate.table_id::<Listing>().unwrap()
+        );
+        assert_eq!(
+            main.column_id(Listing::sku).unwrap(),
+            alternate.column_id(Listing::sku).unwrap()
+        );
+        assert_ne!(
+            main.column_id(Listing::on_hand).unwrap(),
+            alternate.column_id(Listing::on_hand).unwrap()
+        );
+    });
+}
+
+#[test]
+fn lock_mount_checks_framing_and_audit_detects_latent_record_damage() {
+    let lock = history_v3().initialize_lock::<ShopV3>().unwrap();
+    assert_eq!(&lock[..8], b"VTSLOCK1");
+    let metadata_len = u64::from_le_bytes(lock[8..16].try_into().unwrap()) as usize;
+    let body = 16 + metadata_len;
+    let mut trailing = lock.clone();
+    trailing.push(0);
+    let mut version = lock.clone();
+    version[7] = b'2';
+    let mut oversized = lock.clone();
+    oversized[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut invalid_utf8 = lock.clone();
+    invalid_utf8[16] = 0xff;
+    for malformed in [
+        trailing,
+        version,
+        oversized,
+        invalid_utf8,
+        lock[..body - 1].to_vec(),
+    ] {
+        assert!(matches!(
+            SchemaHistory::from_lock(malformed.leak()),
+            Err(HistoryError::InvalidLock)
+        ));
+    }
+
+    // Mount reads the descriptor only. Full validation must reject a changed root record.
+    let mut damaged = lock;
+    let domain = body + 16;
+    assert!(damaged[domain..].starts_with(b"vitreon.schema.root.v1"));
+    damaged[domain] ^= 1;
+    let mounted = SchemaHistory::from_lock(damaged.leak()).unwrap();
+    assert_eq!(
+        mounted.initialize_lock::<ShopV3>(),
+        Err(HistoryError::InvalidLock)
+    );
+    assert_eq!(
+        mounted.verify_append(&mounted),
+        Err(HistoryError::RewrittenHistory)
+    );
 }
 
 #[test]
