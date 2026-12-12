@@ -19,15 +19,38 @@ pub struct Directory {
 impl Directory {
     /// Resolve every component through the already opened parent directory.
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::walk(path, false)
+        Self::walk(path, false, false)
     }
 
     /// Resolve a user data directory, creating missing components privately.
     pub fn ensure(path: &Path) -> io::Result<Self> {
-        Self::walk(path, true)
+        Self::walk(path, true, false)
     }
 
-    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+    /// Create a data hierarchy after checking each anchored parent for an existing store.
+    pub fn ensure_outside_stores(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true, true)
+    }
+
+    /// Validate the existing ancestry without creating absent components.
+    pub fn check_outside_stores(path: &Path) -> io::Result<()> {
+        let path = absolute(path)?;
+        for ancestor in path.ancestors() {
+            match Self::open(ancestor) {
+                Ok(directory) => return directory.require_outside_stores(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    /// Check the current ancestry of this anchored directory.
+    pub fn require_outside_stores(&self) -> io::Result<()> {
+        crate::files::placement::ensure_outside_stores(&self.file, &self.path, &[])
+    }
+
+    fn walk(path: &Path, create: bool, outside_stores: bool) -> io::Result<Self> {
         let absolute = absolute(path)?;
         let path = system_location(&absolute);
         let mut directory = Self {
@@ -38,6 +61,9 @@ impl Directory {
                 .open("/")?,
         };
         for component in path.components().skip(1) {
+            if outside_stores {
+                directory.require_outside_stores()?;
+            }
             match component {
                 Component::Normal(name) => {
                     directory = if create {
@@ -48,6 +74,9 @@ impl Directory {
                 }
                 _ => return Err(io::ErrorKind::InvalidInput.into()),
             }
+        }
+        if outside_stores {
+            directory.require_outside_stores()?;
         }
         Ok(directory)
     }

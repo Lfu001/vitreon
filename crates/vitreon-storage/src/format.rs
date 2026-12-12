@@ -1,5 +1,6 @@
 use crate::RequestId;
 
+pub(crate) const STORE_MAGIC_PREFIX: &[u8; 6] = b"VITRDB";
 const MAGIC: &[u8; 8] = b"VITRDB04";
 const HEADER_SIZE: usize = 136;
 pub(crate) const MANIFEST_SIZE: usize = HEADER_SIZE + blake3::OUT_LEN;

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::poll_fn,
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     task::{Poll, Waker},
 };
 
@@ -20,7 +20,9 @@ use crate::{
     target::Location,
 };
 
+mod backup;
 mod migration;
+pub use backup::{BackupError, BackupInfo, BackupOptions};
 pub use migration::Admin;
 use migration::{SchemaAdmission, SchemaBinding};
 
@@ -61,6 +63,20 @@ impl<S: Schema> Clone for Database<S> {
             read_only: self.read_only,
             schema: PhantomData,
         }
+    }
+}
+
+impl Admin {
+    /// Explicitly upgrade a closed persistent target to the current storage format.
+    ///
+    /// This operation acquires exclusive ownership and preserves the database's
+    /// rows, schema, lineage, and published request completions. Upon an unknown
+    /// outcome, reopen the target to check the format. Repeating the operation
+    /// on an already upgraded target leaves its data and publication unchanged.
+    pub async fn upgrade_storage_format(
+        target: &Target,
+    ) -> Result<crate::StorageFormat, crate::FormatUpgradeError> {
+        Persistent::open_for_format_upgrade(target)?.upgrade_storage_format()
     }
 }
 
@@ -135,6 +151,17 @@ impl<S: Schema> Database<S> {
         let request = admin.request(&plan).await?;
         admin.migrate(&plan, &request).await?;
         Ok(admin.typed::<S>().await?)
+    }
+
+    /// The active persistent storage format, or `None` for a temporary database.
+    pub fn storage_format(&self) -> Option<crate::StorageFormat> {
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .persistent
+            .as_ref()
+            .map(Persistent::storage_format)
     }
 
     /// The validated history point of this persistent database, if bound.
@@ -231,7 +258,7 @@ impl<S: Schema> Database<S> {
             }
             location => {
                 let path = location.persistent_path(true).map_err(CreateError::from)?;
-                let (persistent, data) = seed.fork_to::<S>(&seed_path, &path, data, &sequences)?;
+                let (persistent, data) = seed.fork_to::<S>(&path, data, &sequences)?;
                 Arc::new(Store::new::<S>(data, Some(persistent), sequences))
             }
         };
@@ -364,6 +391,7 @@ pub(crate) struct Store {
     schema: TypeId,
     state: Mutex<State>,
     sequences: Mutex<HashMap<TypeId, i64>>,
+    backup_active: AtomicBool,
     pub(crate) identity: Arc<()>,
 }
 
@@ -426,6 +454,7 @@ impl Store {
                 typed_layout,
             }),
             sequences: Mutex::new(sequences),
+            backup_active: AtomicBool::new(false),
             identity: Arc::new(()),
         }
     }

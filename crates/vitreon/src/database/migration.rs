@@ -204,7 +204,7 @@ impl Store {
 /// that was published.
 #[derive(Clone)]
 pub struct Admin {
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     read_only: bool,
 }
 

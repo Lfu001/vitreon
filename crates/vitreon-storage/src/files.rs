@@ -18,8 +18,14 @@ use crate::local::{
 };
 use crate::{FaultPoint, Observer, StorageError, reader::Integrity};
 
+pub(crate) mod backup;
+pub(crate) mod placement;
+
+const STORE_OWNER: &[u8] = b"VITREON-STORE-OWNER\x01";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
+    Owner,
     Current,
     Sealed,
     Intent,
@@ -32,6 +38,7 @@ pub(crate) enum Entry {
 impl Entry {
     fn name(self) -> &'static CStr {
         match self {
+            Self::Owner => c"STORE-OWNER",
             Self::Current => c"CURRENT",
             Self::Sealed => c"SEALED",
             Self::Intent => c"INTENT",
@@ -100,6 +107,8 @@ impl Files {
             u128::from_be_bytes(unique)
         ))
         .expect("the staging name is ASCII");
+        let _claim = placement::StageClaim::acquire(&parent, &stage)
+            .map_err(|source| io_error("claim store staging directory", path.clone(), source))?;
         mkdir_at(&parent, &stage)
             .map_err(|source| io_error("stage store directory", path.clone(), source))?;
         let created = (|| {
@@ -110,11 +119,22 @@ impl Files {
                 io_error("retain store parent directory", path.clone(), source)
             })?;
             let store = Self::lock(path.clone(), directory, Some(parent))?;
-            // SAFETY: both names are valid and relative to the same live descriptor.
-            let result = unsafe { rename_new(fd, &stage, &name) };
-            unix_result(result)
-                .map_err(|source| io_error("publish store directory", path, source))?;
-            Ok(store)
+            let published = (|| {
+                // The directory already identifies its ownership when its name becomes visible.
+                let entry = Entry::Owner;
+                let mut owner = store.create_stage(entry)?;
+                owner
+                    .write_all(STORE_OWNER)
+                    .map_err(|source| store.io("write store ownership marker", entry, source))?;
+                store.sync_file(&owner, entry)?;
+                // SAFETY: both names are valid and relative to the same live descriptor.
+                unix_result(unsafe { rename_new(fd, &stage, &name) })
+                    .map_err(|source| io_error("publish store directory", path, source))
+            })();
+            if published.is_err() {
+                let _ = store.remove(Entry::Owner);
+            }
+            published.map(|()| store)
         })();
         if created.is_err() {
             // SAFETY: the staging name was created in this live directory.

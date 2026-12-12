@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use crate::{AccessMode, CommitError, ForkError, Publication, RequestId, Snapshot, StorageError};
+use crate::{
+    AccessMode, CommitError, CopyLimits, ForkError, Publication, RequestId, RestoreCatalogs,
+    Snapshot, StorageError, TransferError,
+};
 
 #[derive(Debug)]
 pub enum Store {}
@@ -67,6 +70,10 @@ impl Store {
         match *self {}
     }
 
+    pub fn verify(&mut self) -> Result<(), StorageError> {
+        match *self {}
+    }
+
     pub fn read_snapshot(&mut self) -> Result<Snapshot, StorageError> {
         match *self {}
     }
@@ -116,5 +123,30 @@ impl Store {
     #[cfg(feature = "fault-injection")]
     pub fn bytes_read(&self) -> u64 {
         match *self {}
+    }
+}
+
+pub enum BackupCopy {}
+
+impl BackupCopy {
+    pub fn capture(_: &mut Store, _: &mut Store, _: CopyLimits) -> Result<Self, TransferError> {
+        Err(TransferError::Source(StorageError::UnsupportedPlatform))
+    }
+
+    pub fn write(self, _: &Path) -> Result<(), TransferError> {
+        match self {}
+    }
+
+    pub fn restore<T, O, E>(
+        _: &Path,
+        _: &Path,
+        _: CopyLimits,
+        _: impl FnOnce(&[u8], &[u8]) -> Result<RestoreCatalogs<O>, E>,
+        _: impl FnOnce(&Store, &[u8], u64, SnapshotReader, O) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<TransferError>,
+    {
+        Err(TransferError::Source(StorageError::UnsupportedPlatform).into())
     }
 }

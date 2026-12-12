@@ -65,6 +65,9 @@ impl HistoryImage {
         reader: &SnapshotReader,
     ) -> Result<(), OpenError> {
         let expected = Self::new(expected, self.revision);
+        if self.point.lineage() != expected.point.lineage() {
+            return Err(StorageError::LineageMismatch.into());
+        }
         if self.point != expected.point {
             return Err(OpenError::SchemaMismatch);
         }

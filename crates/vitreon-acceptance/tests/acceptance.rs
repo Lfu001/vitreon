@@ -16,3 +16,5 @@ mod schema_history;
 mod transaction_retries;
 #[path = "typed_operations.rs"]
 mod typed_operations;
+
+mod backup;

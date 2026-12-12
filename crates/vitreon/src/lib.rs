@@ -99,7 +99,7 @@ mod target;
 mod transaction;
 
 pub use constraint::{Constraints, Key};
-pub use database::{Admin, Database};
+pub use database::{Admin, BackupError, BackupInfo, BackupOptions, Database};
 pub use errors::*;
 pub use expression::{Column, ComparisonOperand, Expr, IntoExpr, Nulls, Order, Param};
 pub use group::{Group, GroupKey, Grouped};
@@ -119,7 +119,7 @@ pub use numeric::{Number, Numeric};
 pub use operation::{
     Bound, Operation, Pipeline, PipelineDescriptor, Prepared, ReadOperation, WriteOperation,
 };
-pub use persistent::{RequestId, RequestStatus};
+pub use persistent::{FormatUpgradeError, RequestId, RequestStatus, StorageFormat};
 #[doc(hidden)]
 pub use persistent::{StoredColumn, StoredTable};
 pub use query::{Projection, Query, Select};
@@ -158,6 +158,16 @@ pub mod persistence_testing {
         observer: impl FnMut(FaultPoint) -> io::Result<()> + Send + 'static,
     ) {
         database.observe_persistence(Box::new(observer));
+    }
+
+    /// Upgrade a database while observing the normal persistence boundaries.
+    pub fn upgrade_with_observer(
+        target: &crate::Target,
+        observer: impl FnMut(FaultPoint) -> io::Result<()> + Send + 'static,
+    ) -> Result<crate::StorageFormat, crate::FormatUpgradeError> {
+        let mut persistent = crate::persistent::Persistent::open_for_format_upgrade(target)?;
+        persistent.set_observer(Box::new(observer));
+        persistent.upgrade_storage_format()
     }
 
     /// Observe attempts to encode a migration image after capturing its live base.

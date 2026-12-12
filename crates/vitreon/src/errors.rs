@@ -241,6 +241,9 @@ pub enum StorageError {
         /// The filesystem diagnostic.
         detail: String,
     },
+    /// The database belongs to a different versioned schema lineage.
+    #[error("the database schema belongs to a different lineage")]
+    LineageMismatch,
     /// The published database evidence did not validate.
     #[error("corrupt database: {detail}")]
     Corruption {
@@ -258,6 +261,20 @@ pub enum StorageError {
     /// The persistent representation cannot be read by this library version.
     #[error("unsupported persistent database format")]
     UnsupportedFormat(PathBuf),
+    /// The database uses a catalog generation this engine does not understand.
+    #[error("unsupported persistent catalog generation {generation}")]
+    UnsupportedCatalogFormat {
+        /// The generation declared by the authenticated catalog.
+        generation: u32,
+    },
+    /// The catalog declares capabilities outside the requested access mode.
+    #[error("unrecognized persistent feature bits {bits:#x} (required: {required})")]
+    UnsupportedFeature {
+        /// Whether the features are required even for read-only access.
+        required: bool,
+        /// The unrecognized capability bits.
+        bits: u64,
+    },
     /// Persistent storage is unavailable on this operating system.
     #[error("persistent storage is unsupported on this platform")]
     UnsupportedPlatform,

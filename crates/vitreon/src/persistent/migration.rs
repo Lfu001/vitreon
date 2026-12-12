@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    Catalog, ImageError, Layout, Persistent, Reservations, Sequences, pages::MigrationReceipts,
-    persistent_scalar::Value,
+    Catalog, Encoding, ImageError, Layout, Persistent, Reservations, Sequences,
+    pages::MigrationReceipts, persistent_scalar::Value,
 };
 
 pub(crate) struct MigrationSnapshot {
@@ -28,7 +28,7 @@ pub(crate) struct MigrationSnapshot {
 }
 
 pub(crate) struct MigrationBasis {
-    database: [u8; 16],
+    encoding: Encoding,
     generation: u64,
     revision: u64,
     receipts: Vec<[u8; 16]>,
@@ -53,7 +53,7 @@ impl Persistent {
             path,
             mode,
             |store, bytes, generation, reader| -> Result<_, OpenError> {
-                let catalog = Catalog::decode(bytes, &reader, path)?;
+                let catalog = Catalog::decode(bytes, &reader, mode)?;
                 catalog.validate_tables(&reader)?;
                 if let Some(source) = expected {
                     catalog.check_migration_history(source, &reader)?;
@@ -64,6 +64,7 @@ impl Persistent {
                 Ok((catalog, generation, reader, reservations))
             },
         )?;
+        let encoding = catalog.encoding();
         let layout = Layout {
             tables: Vec::new(),
             definition: catalog.schema,
@@ -71,7 +72,7 @@ impl Persistent {
         };
         Ok(Self::new(
             layout,
-            catalog.database,
+            encoding,
             storage,
             generation,
             reader,
@@ -109,7 +110,7 @@ impl Persistent {
         &mut self,
         plan: &MigrationPlan,
     ) -> Result<MigrationRequest, MigrationError> {
-        let request = MigrationRequest::new(self.database, plan)?;
+        let request = MigrationRequest::new(self.encoding.database, plan)?;
         self.check_migration_source(&plan.source)?;
         Ok(request)
     }
@@ -118,7 +119,7 @@ impl Persistent {
         &mut self,
         request: MigrationRequest,
     ) -> Result<MigrationStatus, MigrationError> {
-        if request.database != self.database {
+        if request.database != self.encoding.database {
             return Ok(MigrationStatus::Mismatch);
         }
         let snapshot = self.catalog_snapshot()?;
@@ -197,7 +198,7 @@ impl Persistent {
             .checked_add(1)
             .ok_or(StorageError::GenerationExhausted)?;
         Ok(MigrationBasis {
-            database: self.database,
+            encoding: self.encoding,
             generation: self.generation,
             revision,
             receipts: self.storage.receipt_ids()?,
@@ -271,7 +272,7 @@ impl MigrationBasis {
         self.receipts
             .push(request.commit_id().storage_id().0.to_le_bytes());
         let (bytes, catalog_len) = Catalog::encode(
-            self.database,
+            self.encoding,
             &destination.layout,
             data,
             sequences,

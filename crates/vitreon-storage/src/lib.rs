@@ -27,6 +27,10 @@ pub use unsupported::Store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod files;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use files::backup::BackupCopy;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub use unsupported::BackupCopy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod format;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod local;
@@ -53,6 +57,29 @@ use std::sync::Arc;
 use files::{Entry, Files};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use format::{Manifest, Requests};
+
+/// The space and copy-rate bounds for one archive or restore.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyLimits {
+    pub max_bytes: u64,
+    pub bytes_per_second: Option<std::num::NonZeroU64>,
+}
+
+/// The catalogs to install in the new database, and application provenance.
+pub struct RestoreCatalogs<T> {
+    pub main: Vec<u8>,
+    pub identities: Vec<u8>,
+    pub origin: T,
+}
+
+/// The failure stage of a physical transfer.
+#[derive(Debug)]
+pub enum TransferError {
+    Source(StorageError),
+    Destination(StorageError),
+    SizeLimit { required: u64, maximum: u64 },
+    PublicationUnknown(StorageError),
+}
 
 /// The storage identifier supplied for one logical request.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

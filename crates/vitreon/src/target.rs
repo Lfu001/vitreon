@@ -127,6 +127,15 @@ impl Location {
             Self::Managed(target) => target.resolve(create),
         }
     }
+
+    pub(crate) fn restore_path(&self) -> Result<PathBuf, TargetError> {
+        match self {
+            Self::Temporary(_) => unreachable!("restore requires a persistent target"),
+            Self::Path(path) => Ok(path.clone()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Managed(target) => target.resolve_restore(),
+        }
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), TargetError> {
@@ -153,6 +162,24 @@ mod managed {
 
     const MARKER: &str = "vitreon.toml";
     const LOCATOR: &str = "instance-id";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Resolve {
+        Open,
+        Create,
+        Restore,
+    }
+
+    impl Resolve {
+        fn create(self) -> bool {
+            self != Self::Open
+        }
+    }
+
+    fn check_outside_stores(path: &Path) -> Result<(), TargetError> {
+        Directory::check_outside_stores(path)
+            .map_err(|error| placement_io("validate restore placement", error))
+    }
 
     #[derive(Clone)]
     pub(crate) struct Target {
@@ -206,39 +233,65 @@ mod managed {
         }
 
         pub(super) fn resolve(&self, create: bool) -> Result<PathBuf, TargetError> {
+            self.resolve_path(if create {
+                Resolve::Create
+            } else {
+                Resolve::Open
+            })
+        }
+
+        pub(super) fn resolve_restore(&self) -> Result<PathBuf, TargetError> {
+            let root = self.data.join("vitreon");
+            if let Some(project) = &self.project {
+                check_outside_stores(&project.directory.join(".vitreon"))?;
+                let instances = root.join("projects").join(&project.id).join("instances");
+                let data = match project.resolve(Resolve::Open) {
+                    Ok(instance) => instances.join(instance).join("databases"),
+                    Err(TargetError::DatabaseNotFound) => instances,
+                    Err(error) => return Err(error),
+                };
+                check_outside_stores(&data)?;
+            } else {
+                check_outside_stores(&root.join("global"))?;
+            }
+            self.resolve_path(Resolve::Restore)
+        }
+
+        fn resolve_path(&self, mode: Resolve) -> Result<PathBuf, TargetError> {
             let instance = self
                 .project
                 .as_ref()
-                .map(|project| project.resolve(create))
+                .map(|project| project.resolve(mode))
                 .transpose()?;
-            let mut directory = root(&self.data, create)?;
+            let mut directory = root(&self.data, mode)?;
             if let (Some(project), Some(instance)) = (&self.project, instance) {
                 for name in ["projects", &project.id, "instances", &instance, "databases"] {
-                    directory = descend(&directory, name, create)?;
+                    directory = descend(&directory, name, mode)?;
                 }
             } else {
-                directory = descend(&directory, "global", create)?;
+                directory = descend(&directory, "global", mode)?;
             }
             Ok(directory.path().join(&self.name))
         }
     }
 
     impl Project {
-        fn resolve(&self, create: bool) -> Result<String, TargetError> {
+        fn resolve(&self, mode: Resolve) -> Result<String, TargetError> {
             let project = Directory::open(&self.directory)
                 .map_err(|error| placement_io("open project directory", error))?;
             if read_project(&project)?.as_deref() != Some(self.id.as_str()) {
                 return Err(TargetError::InvalidProject);
             }
-            let local = descend(&project, ".vitreon", create)?;
+            let local = descend(&project, ".vitreon", mode)?;
             let read = || local.read(OsStr::new(LOCATOR), true, 32);
             let bytes = match read() {
-                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                Err(error) if mode.create() && error.kind() == io::ErrorKind::NotFound => {
                     let mut random = [0; 16];
                     getrandom::fill(&mut random)
                         .map_err(|error| StorageError::Identity(error.to_string()))?;
                     let id = format!("{:032x}", u128::from_be_bytes(random));
                     let stage = format!(".instance-{id}");
+                    check_directory(&local, mode)?;
                     match local.publish(OsStr::new(LOCATOR), OsStr::new(&stage), id.as_bytes()) {
                         Ok(()) => Ok(id.into_bytes()),
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read(),
@@ -252,7 +305,8 @@ mod managed {
             if !valid_instance(id) {
                 return Err(TargetError::InvalidLocator);
             }
-            if create {
+            if mode.create() {
+                check_directory(&local, mode)?;
                 local
                     .sync_entry(OsStr::new(LOCATOR))
                     .map_err(|error| placement_io("sync project locator", error))?;
@@ -305,24 +359,36 @@ mod managed {
         return Ok(home.join("Library/Application Support"));
     }
 
-    fn root(data: &Path, create: bool) -> Result<Directory, TargetError> {
-        let directory = if create {
-            Directory::ensure(data)
-        } else {
-            Directory::open(data)
+    fn root(data: &Path, mode: Resolve) -> Result<Directory, TargetError> {
+        let directory = match mode {
+            Resolve::Open => Directory::open(data),
+            Resolve::Create => Directory::ensure(data),
+            Resolve::Restore => Directory::ensure_outside_stores(data),
         }
         .map_err(|error| placement_io("resolve user data directory", error))?;
-        descend(&directory, "vitreon", create)
+        descend(&directory, "vitreon", mode)
     }
 
-    fn descend(directory: &Directory, name: &str, create: bool) -> Result<Directory, TargetError> {
+    fn descend(directory: &Directory, name: &str, mode: Resolve) -> Result<Directory, TargetError> {
+        check_directory(directory, mode)?;
         let name = OsStr::new(name);
-        let result = if create {
+        let child = if mode.create() {
             directory.child_or_create(name, true)
         } else {
             directory.child(name, true)
-        };
-        result.map_err(|error| placement_io("resolve private managed directory", error))
+        }
+        .map_err(|error| placement_io("resolve private managed directory", error))?;
+        check_directory(&child, mode)?;
+        Ok(child)
+    }
+
+    fn check_directory(directory: &Directory, mode: Resolve) -> Result<(), TargetError> {
+        if mode == Resolve::Restore {
+            directory
+                .require_outside_stores()
+                .map_err(|error| placement_io("validate restore placement", error))?;
+        }
+        Ok(())
     }
 
     fn placement_io(operation: &'static str, error: io::Error) -> TargetError {
@@ -335,10 +401,10 @@ mod managed {
 
     pub(super) fn discover(id: &str) -> Result<Vec<ProjectDatabase>, TargetError> {
         let instances = (|| {
-            let root = root(&data_directory()?, false)?;
-            let projects = descend(&root, "projects", false)?;
-            let project = descend(&projects, id, false)?;
-            descend(&project, "instances", false)
+            let root = root(&data_directory()?, Resolve::Open)?;
+            let projects = descend(&root, "projects", Resolve::Open)?;
+            let project = descend(&projects, id, Resolve::Open)?;
+            descend(&project, "instances", Resolve::Open)
         })();
         let instances = match instances {
             Err(TargetError::DatabaseNotFound) => return Ok(Vec::new()),
@@ -346,13 +412,13 @@ mod managed {
         };
         let mut found = Vec::new();
         for instance in names(&instances, valid_instance)? {
-            let directory = descend(&instances, &instance, false)?;
-            let databases = match descend(&directory, "databases", false) {
+            let directory = descend(&instances, &instance, Resolve::Open)?;
+            let databases = match descend(&directory, "databases", Resolve::Open) {
                 Err(TargetError::DatabaseNotFound) => continue,
                 result => result?,
             };
             for name in names(&databases, |name| validate_name(name).is_ok())? {
-                let path = descend(&databases, &name, false)?.path().to_owned();
+                let path = descend(&databases, &name, Resolve::Open)?.path().to_owned();
                 found.push(ProjectDatabase {
                     instance: instance.clone(),
                     name,

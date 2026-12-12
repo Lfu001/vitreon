@@ -7,12 +7,16 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use vitreon_storage::SnapshotReader;
+use vitreon_storage::{AccessMode, SnapshotReader};
 
+mod backup;
+mod format;
 mod history;
 mod migration;
 mod pages;
 mod reservations;
+use format::Features;
+pub use format::{FormatUpgradeError, StorageFormat};
 use history::HistoryImage;
 pub(crate) use migration::MigrationSnapshot;
 pub(crate) use pages::{LookupPositions, RowIdentities, StoredRows};
@@ -29,8 +33,6 @@ use crate::{
     persistent_scalar::{self, ScalarType, Value},
     schema::logical_name,
 };
-
-const FORMAT: u32 = 1;
 
 /// A durable identifier for one logical commit request, scoped to its database.
 ///
@@ -331,6 +333,8 @@ impl Layout {
 #[derive(Deserialize, Serialize)]
 struct Catalog {
     format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    features: Option<Features>,
     database: [u8; 16],
     schema: SchemaDefinition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +348,8 @@ struct Catalog {
 #[derive(Serialize)]
 struct CatalogRef<'a> {
     format: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    features: Option<Features>,
     database: [u8; 16],
     schema: &'a SchemaDefinition,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,9 +368,15 @@ struct TableCatalog {
 
 type Sequences = HashMap<TypeId, i64>;
 
+#[derive(Clone, Copy)]
+struct Encoding {
+    database: [u8; 16],
+    format: StorageFormat,
+}
+
 impl Catalog {
     fn encode(
-        database: [u8; 16],
+        encoding: Encoding,
         layout: &Layout,
         data: &Data,
         sequences: &Sequences,
@@ -394,8 +406,9 @@ impl Catalog {
         serde_json::to_writer(
             &mut bytes,
             &CatalogRef {
-                format: FORMAT,
-                database,
+                format: encoding.format as u32,
+                features: encoding.format.features(),
+                database: encoding.database,
                 schema: &layout.definition,
                 history,
                 tables,
@@ -412,9 +425,9 @@ impl Catalog {
         bytes: &[u8],
         layout: &Layout,
         reader: &SnapshotReader,
-        path: &Path,
+        mode: AccessMode,
     ) -> Result<Self, OpenError> {
-        let catalog = Self::decode(bytes, reader, path)?;
+        let catalog = Self::decode(bytes, reader, mode)?;
         catalog.check_layout(layout, reader)?;
         Ok(catalog)
     }
@@ -431,13 +444,44 @@ impl Catalog {
         self.validate_tables(reader)
     }
 
-    fn decode(bytes: &[u8], reader: &SnapshotReader, path: &Path) -> Result<Self, OpenError> {
-        let catalog: Self = serde_json::from_slice(bytes)
-            .map_err(|_| StorageError::from(reader.corruption("invalid database catalog")))?;
-        if catalog.format != FORMAT {
-            return Err(StorageError::UnsupportedFormat(path.to_owned()).into());
+    fn decode(bytes: &[u8], reader: &SnapshotReader, mode: AccessMode) -> Result<Self, OpenError> {
+        let corrupt = || StorageError::from(reader.corruption("invalid database catalog"));
+        Self::check_format(bytes, mode, corrupt)?;
+        serde_json::from_slice(bytes).map_err(|_| corrupt().into())
+    }
+
+    fn check_format(
+        bytes: &[u8],
+        mode: AccessMode,
+        corrupt: impl Fn() -> StorageError,
+    ) -> Result<(), StorageError> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: u32,
+            features: Option<serde_json::Value>,
         }
-        Ok(catalog)
+
+        let header: Header = serde_json::from_slice(bytes).map_err(|_| corrupt())?;
+        let format = StorageFormat::decode(header.format)?;
+        match (format, header.features) {
+            (StorageFormat::V1, None) => {}
+            (StorageFormat::V2, Some(features)) => {
+                let features: Features = serde_json::from_value(features).map_err(|_| corrupt())?;
+                if !features.is_versioned() {
+                    return Err(corrupt());
+                }
+                features.check_access(mode)?;
+            }
+            _ => return Err(corrupt()),
+        }
+        Ok(())
+    }
+
+    fn encoding(&self) -> Encoding {
+        Encoding {
+            database: self.database,
+            format: StorageFormat::decode(self.format).expect("validated catalog format"),
+        }
     }
 
     fn validate_tables(&self, reader: &SnapshotReader) -> Result<(), OpenError> {
@@ -487,7 +531,7 @@ impl Catalog {
 
 pub(crate) struct Persistent {
     pub(crate) layout: Arc<Layout>,
-    database: [u8; 16],
+    encoding: Encoding,
     generation: u64,
     storage: vitreon_storage::Store,
     active: HashSet<RequestId>,
@@ -508,18 +552,21 @@ impl Persistent {
         let data = Data::new(constraints);
         let layout = Layout::new::<S>(&data.constraints)?;
         let database = random_id()?;
+        let encoding = Encoding {
+            database,
+            format: StorageFormat::V2,
+        };
         let sequences = HashMap::new();
         let (bytes, catalog_len) =
-            Catalog::encode(database, &layout, &data, &sequences, &[], 0, &[])
+            Catalog::encode(encoding, &layout, &data, &sequences, &[], 0, &[])
                 .map_err(|_| SchemaError::HistoryMismatch)?;
         let storage = vitreon_storage::Store::create_paged(path, &bytes, catalog_len)
             .map_err(create_error)?;
-        Self::finish_create(storage, database, layout, data, &sequences)
+        Self::finish_create(storage, encoding, layout, data, &sequences)
     }
 
     pub(crate) fn fork_to<S: Schema>(
         &mut self,
-        seed_path: &Path,
         path: &Path,
         data: Data,
         sequences: &Sequences,
@@ -529,7 +576,7 @@ impl Persistent {
             .read_catalog()
             .map_err(StorageError::from)
             .map_err(ExecutionError::from)?;
-        let mut catalog = Catalog::open(&bytes, &self.layout, &reader, seed_path)?;
+        let mut catalog = Catalog::open(&bytes, &self.layout, &reader, AccessMode::ReadWrite)?;
         let prefix_len = catalog
             .tables
             .iter()
@@ -565,18 +612,22 @@ impl Persistent {
                     }
                 })?;
         Ok(Self::finish_create(
-            storage, database, layout, data, sequences,
+            storage,
+            catalog.encoding(),
+            layout,
+            data,
+            sequences,
         )?)
     }
 
     fn finish_create(
         mut storage: vitreon_storage::Store,
-        database: [u8; 16],
+        encoding: Encoding,
         layout: Layout,
         data: Data,
         sequences: &Sequences,
     ) -> Result<(Self, Data), CreateError> {
-        let reservations = Reservations::create(&storage, database, &layout, sequences)?;
+        let reservations = Reservations::create(&storage, encoding.database, &layout, sequences)?;
         let (bytes, reader) = storage.read_catalog().map_err(StorageError::from)?;
         let catalog: Catalog =
             serde_json::from_slice(&bytes).expect("fresh catalog was encoded by this library");
@@ -587,7 +638,7 @@ impl Persistent {
         Ok((
             Self::new(
                 layout,
-                database,
+                encoding,
                 storage,
                 0,
                 reader,
@@ -607,6 +658,10 @@ impl Persistent {
         let constraints = S::__constraints();
         let layout = Layout::new::<S>(&constraints)?;
         Self::open_layout(path, read_only, layout, constraints)
+    }
+
+    pub(crate) fn storage_format(&self) -> StorageFormat {
+        self.encoding.format
     }
 
     pub(crate) fn schema_point(&self) -> Option<SchemaPoint> {
@@ -638,12 +693,12 @@ impl Persistent {
                 path,
                 mode,
                 |store, bytes, generation, reader| -> Result<_, OpenError> {
-                    let catalog = Catalog::open(bytes, &layout, &reader, path)?;
+                    let catalog = Catalog::open(bytes, &layout, &reader, mode)?;
                     let reservations = Reservations::open(store, mode, &catalog, path)?;
                     Ok((catalog, generation, reader, reservations))
                 },
             )?;
-        let database = catalog.database;
+        let encoding = catalog.encoding();
         let receipts = catalog.receipts;
         let migrations = catalog.migrations;
         let history_image = catalog.history;
@@ -656,7 +711,7 @@ impl Persistent {
             .collect();
         let state = Self::new(
             layout,
-            database,
+            encoding,
             storage,
             generation,
             reader,
@@ -670,7 +725,7 @@ impl Persistent {
 
     fn new(
         layout: Layout,
-        database: [u8; 16],
+        encoding: Encoding,
         storage: vitreon_storage::Store,
         generation: u64,
         reader: SnapshotReader,
@@ -681,7 +736,7 @@ impl Persistent {
     ) -> Self {
         Self {
             layout: Arc::new(layout),
-            database,
+            encoding,
             storage,
             generation,
             reader,
@@ -710,7 +765,7 @@ impl Persistent {
     }
 
     pub(crate) fn status(&mut self, id: RequestId) -> Result<RequestStatus, RequestStatusError> {
-        if id.database() != self.database {
+        if id.database() != self.encoding.database {
             return Err(RequestStatusError::WrongDatabase);
         }
         self.verify()?;
@@ -739,7 +794,7 @@ impl Persistent {
             }
         }
         loop {
-            let id = RequestId::new(self.database)?;
+            let id = RequestId::new(self.encoding.database)?;
             if self.status(id)? == RequestStatus::NotCommitted {
                 self.active.insert(id);
                 return Ok(id);
@@ -781,7 +836,7 @@ impl Persistent {
             .map_err(|error| CommitError::NotCommitted(ExecutionError::from(error).into()))?;
         let revision = self.history_image.map_or(0, |image| image.revision);
         let (bytes, catalog_len) = Catalog::encode(
-            self.database,
+            self.encoding,
             &self.layout,
             data,
             sequences,
@@ -839,6 +894,7 @@ impl Persistent {
                     ImageError::Unknown(reader.corruption("invalid newly published catalog").into())
                 })?;
                 self.generation = generation;
+                self.encoding = catalog.encoding();
                 self.receipts = catalog.receipts;
                 self.migrations = catalog.migrations;
                 self.history_image = catalog.history;
