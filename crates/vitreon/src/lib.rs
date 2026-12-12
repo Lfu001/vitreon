@@ -81,8 +81,6 @@ mod constraint;
 mod database;
 mod errors;
 mod expression;
-mod group;
-mod join;
 mod migration;
 mod mutation;
 mod numeric;
@@ -102,10 +100,6 @@ pub use constraint::{Constraints, Key};
 pub use database::{Admin, BackupError, BackupInfo, BackupOptions, Database};
 pub use errors::*;
 pub use expression::{Column, ComparisonOperand, Expr, IntoExpr, Nulls, Order, Param};
-pub use group::{Group, GroupKey, Grouped};
-pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
-#[doc(hidden)]
-pub use join::{Optional, Present};
 pub use migration::{
     HistoricalColumn, HistoricalRow, HistoricalTable, HistoryError, Migration, MigrationPlan,
     MigrationRequest, MigrationStatus, ObjectId, SchemaHistory, SchemaPoint, Transform,
@@ -122,7 +116,12 @@ pub use operation::{
 pub use persistent::{FormatUpgradeError, RequestId, RequestStatus, StorageFormat};
 #[doc(hidden)]
 pub use persistent::{StoredColumn, StoredTable};
-pub use query::{Projection, Query, Select};
+pub use query::{
+    FullJoin, Group, GroupKey, Grouped, InnerJoin, JoinRow, LeftJoin, Projection, Query, RightJoin,
+    Select,
+};
+#[doc(hidden)]
+pub use query::{Optional, Present};
 #[doc(hidden)]
 pub use row::{EncodedParams, EncodedRow, EncodedScalar, EvalRow};
 pub use scalar::{Date, Decimal, F64, Predicate, Scalar, ScalarValue, Timestamp, Uuid};

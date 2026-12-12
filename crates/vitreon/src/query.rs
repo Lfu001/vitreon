@@ -12,6 +12,14 @@ use crate::{
     stream::{Cursor, ScanWork},
 };
 
+mod group;
+mod join;
+
+pub use group::{Group, GroupKey, Grouped};
+pub use join::{FullJoin, InnerJoin, JoinRow, LeftJoin, RightJoin};
+#[doc(hidden)]
+pub use join::{Optional, Present};
+
 mod projection_sealed {
     pub trait Sealed<T> {}
 }
@@ -512,8 +520,8 @@ impl<T: 'static, R: Send + Sync + 'static> sealed::Operation for Select<T, R> {
     }
 }
 
-impl<T: 'static, K: Clone + Send + Sync + 'static> projection_sealed::Sealed<crate::Group<T, K>>
-    for crate::GroupKey<T, K>
+impl<T: 'static, K: Clone + Send + Sync + 'static> projection_sealed::Sealed<Group<T, K>>
+    for GroupKey<T, K>
 {
 }
 
