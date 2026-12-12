@@ -423,6 +423,44 @@ fn flip(path: &Path, offset: u64) {
 }
 
 #[test]
+fn a_damaged_equality_index_key_cannot_turn_a_match_into_an_empty_result() {
+    block_on(async {
+        let root = tempdir().unwrap();
+        let path = root.path().join("catalog");
+        let target = Target::path(&path);
+        let request = seed(&target).await;
+        let db = Database::<Catalog>::open_read_only(&target).await.unwrap();
+        assert_eq!(items(&db, "old").await, [(1, 2)]);
+        drop(db);
+
+        // Change one decimal digit of the persisted lookup key. The leaf
+        // remains valid JSON and the original row stays intact.
+        let snapshot = path.join("snapshot-1");
+        let bytes = fs::read(&snapshot).unwrap();
+        let hash = blake3::hash(br#"{"Text":"old"}"#);
+        let key = serde_json::to_vec(hash.as_bytes()).unwrap();
+        let mut matches = bytes
+            .windows(key.len())
+            .enumerate()
+            .filter(|(_, part)| *part == key);
+        let (start, _) = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        let last_digit = start + key.len() - 2;
+        flip(&snapshot, last_digit as u64);
+        let before = evidence(&path);
+
+        let db = Database::<Catalog>::open_read_only(&target).await.unwrap();
+        assert_corruption(&db, request, false).await;
+        assert!(matches!(
+            db.begin().await,
+            Err(BeginError::Storage(StorageError::Stopped))
+        ));
+        drop(db);
+        assert_eq!(evidence(&path), before);
+    });
+}
+
+#[test]
 fn changes_to_published_rows_or_receipts_stop_existing_handles_and_preserve_evidence() {
     for receipt in [false, true] {
         block_on(async {

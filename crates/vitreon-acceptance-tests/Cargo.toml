@@ -6,8 +6,10 @@ publish = false
 autotests = false
 
 [dev-dependencies]
+blake3.workspace = true
 db = { package = "vitreon", path = "../vitreon" }
 futures = { workspace = true, features = ["executor"] }
+serde_json.workspace = true
 tempfile.workspace = true
 
 [features]

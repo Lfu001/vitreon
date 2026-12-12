@@ -1,21 +1,32 @@
-# Move the specification into code
+# Maintain the public contract
 
-Use a Cargo workspace for the Rust product crates. The [requirement index](requirements.md) describes scope and dependencies. The coordinator selects and sequences tasks from the current state and user priorities.
+Start with the [requirement index](requirements.md) to find the Rust types, Rustdoc and public acceptance tests for each behavior. Generate the [API reference](../../README.md#browse-the-api) from Rustdoc. The Cargo workspace builds and tests without the historical design files.
 
-The specification reader uses these files from the approved merge `c11b96af439ebf727f42e7a57e5df402c6680801` even after they leave the current tree.
+When changing a contract, update its types, signatures, errors and Rustdoc together. Exercise the public API from the acceptance crate and preserve useful counterexamples as regression tests. Record the reviewed candidate and tests in the index. Keep unverified conditions explicit.
 
-| Subject | Path at approval |
-| --- | --- |
-| User-visible behavior and guarantees | `scratchpad/vitreon-design/14-decision-atlas.html` |
-| Rust public API and examples | `scratchpad/vitreon-design/15-rust-public-api.html` |
-| Internal design, acceptance conditions, and outstanding evidence | `scratchpad/vitreon-design/IMPLEMENTATION.md` |
+## Consult the approved design
 
-Read each assigned section by passing its selector to the reader. Set `selector` to the assigned `source#section` value. Use `--list` to show available selectors. If the checkout is shallow, fetch the approved commit before using the reader.
+For an assigned selector or a question about an earlier decision, read the frozen snapshot from Git. The reader uses merge `c11b96af439ebf727f42e7a57e5df402c6680801`. If a shallow checkout lacks that commit, fetch it first.
 
 ```sh
-node scripts/read-spec.mjs "$selector"
+git fetch origin c11b96af439ebf727f42e7a57e5df402c6680801
 ```
 
-Follow a source reference only when the selected section leaves a question open. Read the relevant part of the older review history or evidence for that question.
+From the repository root, list selectors and read the relevant section. For example, the second command prints the approved durability requirements.
 
-Capture the contract in types, signatures, errors, and Rustdoc. Verify the behavior through the public API. Generate API references from Rustdoc and write how-to guides and tutorials for user tasks as needed. Treat the design materials as a frozen snapshot and move useful counterexamples and fixtures into the tests. Once the evidence covers a guarantee, point its task at the code and tests. Remove the scratchpad from the current tree once no remaining requirement needs it.
+```sh
+node scripts/read-spec.mjs --list
+node scripts/read-spec.mjs atlas#durability
+```
+
+| Selector prefix | Source under `scratchpad/vitreon-design/` at approval |
+| --- | --- |
+| `atlas` | `14-decision-atlas.html` for behavior and guarantees |
+| `api` | `15-rust-public-api.html` for the original Rust API sketches |
+| `handoff` | `IMPLEMENTATION.md` for internal design, acceptance conditions and evidence |
+
+Follow a historical reference only if the assigned section leaves a question open. Use the same revision to read linked files. For example, to inspect the original evidence summary, run
+
+```sh
+git show c11b96af439ebf727f42e7a57e5df402c6680801:scratchpad/vitreon-design/DESIGN-HISTORY.md
+```
