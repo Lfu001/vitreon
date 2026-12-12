@@ -127,13 +127,18 @@ impl LogicalSchema {
     }
 
     fn valid_constraints(&self) -> bool {
-        let primary = self.tables.iter().filter_map(|(name, table)| {
-            (!table.key.is_empty()).then(|| (name.as_str(), sorted_key(&table.key)))
-        });
-        let unique = self.constraints.iter().filter_map(|constraint| {
-            (matches!(constraint.kind, ConstraintKind::Unique) && !constraint.columns.is_empty())
-                .then(|| (constraint.table.as_str(), sorted_key(&constraint.columns)))
-        });
+        let primary = self
+            .tables
+            .iter()
+            .filter(|(_, table)| !table.key.is_empty())
+            .map(|(name, table)| (name.as_str(), sorted_key(&table.key)));
+        let unique = self
+            .constraints
+            .iter()
+            .filter(|constraint| {
+                matches!(constraint.kind, ConstraintKind::Unique) && !constraint.columns.is_empty()
+            })
+            .map(|constraint| (constraint.table.as_str(), sorted_key(&constraint.columns)));
         let keys: HashSet<_> = primary.chain(unique).collect();
         let mut names = HashSet::new();
         self.constraints.iter().all(|constraint| {

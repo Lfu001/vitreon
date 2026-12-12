@@ -551,7 +551,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vitreon-acceptance"
+name = "vitreon-acceptance-tests"
 version = "0.1.0"
 dependencies = [
  "futures",

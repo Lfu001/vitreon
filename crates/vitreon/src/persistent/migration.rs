@@ -65,6 +65,7 @@ impl Persistent {
             },
         )?;
         let encoding = catalog.encoding();
+        let metadata = catalog.metadata();
         let layout = Layout {
             tables: Vec::new(),
             definition: catalog.schema,
@@ -76,9 +77,7 @@ impl Persistent {
             storage,
             generation,
             reader,
-            catalog.receipts,
-            catalog.migrations,
-            catalog.history,
+            metadata,
             reservations,
         ))
     }

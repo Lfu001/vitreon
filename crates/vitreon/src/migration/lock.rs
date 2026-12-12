@@ -12,6 +12,8 @@ use super::{
 };
 use crate::{Schema, persistent_scalar::Value};
 
+type MigrationData = (Vec<(ObjectId, Value)>, Vec<TransformSpec>);
+
 const LOCK_MAGIC: &[u8; 8] = b"VTSLOCK1";
 const LOCK_HEADER_LEN: usize = 16;
 
@@ -246,7 +248,7 @@ impl SchemaHistory {
         }
     }
 
-    fn migration_data(&self) -> Result<(Vec<(ObjectId, Value)>, Vec<TransformSpec>), HistoryError> {
+    fn migration_data(&self) -> Result<MigrationData, HistoryError> {
         let end = self
             .bytes
             .len()

@@ -377,14 +377,14 @@ fn connecting_during_first_create_leaves_a_complete_database() {
         let start = &start;
         let creator = scope.spawn(move || {
             start.wait();
-            let database = block_on(Database::<Shop>::create(&target)).unwrap();
+            let database = block_on(Database::<Shop>::create(target)).unwrap();
             contended.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(database);
         });
         start.wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match block_on(Database::<Shop>::open_read_only(&target)) {
+            match block_on(Database::<Shop>::open_read_only(target)) {
                 Err(OpenError::Storage(StorageError::InUse)) => break,
                 Err(OpenError::NotFound) if Instant::now() < deadline => thread::yield_now(),
                 Err(error) => panic!("unexpected open result: {error:?}"),

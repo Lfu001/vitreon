@@ -85,9 +85,8 @@ impl Files {
                 io::ErrorKind::InvalidInput.into(),
             )
         })?;
-        let name = name_cstring(name).map_err(|source| {
-            io_error("encode store directory name", path.clone(), source.into())
-        })?;
+        let name = name_cstring(name)
+            .map_err(|source| io_error("encode store directory name", path.clone(), source))?;
         let parent = Directory::open(parent_path)
             .map(Directory::into_file)
             .map_err(|source| io_error("open parent directory", parent_path.into(), source))?;

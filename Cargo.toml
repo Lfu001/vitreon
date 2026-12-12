@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/vitreon",
-    "crates/vitreon-acceptance",
+    "crates/vitreon-acceptance-tests",
     "crates/vitreon-derive",
     "crates/vitreon-storage",
 ]

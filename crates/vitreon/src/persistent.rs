@@ -374,7 +374,21 @@ struct Encoding {
     format: StorageFormat,
 }
 
+struct CatalogMetadata {
+    receipts: ReceiptIndex,
+    migrations: MigrationReceipts,
+    history: Option<HistoryImage>,
+}
+
 impl Catalog {
+    fn metadata(&self) -> CatalogMetadata {
+        CatalogMetadata {
+            receipts: self.receipts,
+            migrations: self.migrations,
+            history: self.history,
+        }
+    }
+
     fn encode(
         encoding: Encoding,
         layout: &Layout,
@@ -631,22 +645,10 @@ impl Persistent {
         let (bytes, reader) = storage.read_catalog().map_err(StorageError::from)?;
         let catalog: Catalog =
             serde_json::from_slice(&bytes).expect("fresh catalog was encoded by this library");
-        let receipts = catalog.receipts;
-        let migrations = catalog.migrations;
-        let history_image = catalog.history;
+        let metadata = catalog.metadata();
         let data = catalog.install(&layout, &reader, &data);
         Ok((
-            Self::new(
-                layout,
-                encoding,
-                storage,
-                0,
-                reader,
-                receipts,
-                migrations,
-                history_image,
-                reservations,
-            ),
+            Self::new(layout, encoding, storage, 0, reader, metadata, reservations),
             data,
         ))
     }
@@ -699,9 +701,7 @@ impl Persistent {
                 },
             )?;
         let encoding = catalog.encoding();
-        let receipts = catalog.receipts;
-        let migrations = catalog.migrations;
-        let history_image = catalog.history;
+        let metadata = catalog.metadata();
         let data = catalog.install(&layout, &reader, &Data::new(constraints));
         let sequences = layout
             .tables
@@ -715,9 +715,7 @@ impl Persistent {
             storage,
             generation,
             reader,
-            receipts,
-            migrations,
-            history_image,
+            metadata,
             reservations,
         );
         Ok((state, data, sequences))
@@ -729,9 +727,7 @@ impl Persistent {
         storage: vitreon_storage::Store,
         generation: u64,
         reader: SnapshotReader,
-        receipts: ReceiptIndex,
-        migrations: MigrationReceipts,
-        history_image: Option<HistoryImage>,
+        metadata: CatalogMetadata,
         reservations: Reservations,
     ) -> Self {
         Self {
@@ -740,9 +736,9 @@ impl Persistent {
             storage,
             generation,
             reader,
-            receipts,
-            migrations,
-            history_image,
+            receipts: metadata.receipts,
+            migrations: metadata.migrations,
+            history_image: metadata.history,
             reservations,
             active: HashSet::new(),
             #[cfg(feature = "fault-injection")]
