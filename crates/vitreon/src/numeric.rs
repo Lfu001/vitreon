@@ -1,7 +1,9 @@
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{ToPrimitive, Zero};
 
-use crate::{Decimal, ExecutionError, F64, Scalar, ScalarValue};
+use crate::{
+    Decimal, DecimalPrecision, ExecutionError, F64, Scalar, ScalarValue, ValidDecimalScale,
+};
 
 use ExecutionError::{
     DecimalOverflow, DivisionByZero, InexactResult, IntegerOverflow, InvalidConversion,
@@ -118,18 +120,21 @@ macro_rules! integer {
 integer!(i32, to_i32);
 integer!(i64, to_i64);
 
-impl<const P: u32, const S: u32> Numeric for Decimal<P, S> {
+impl<const P: u32, const S: u32> Numeric for Decimal<P, S>
+where
+    DecimalPrecision<P>: ValidDecimalScale<S>,
+{
     type Average = Self;
 }
-impl<const P: u32, const S: u32> sealed::Numeric for Decimal<P, S> {
+impl<const P: u32, const S: u32> sealed::Numeric for Decimal<P, S>
+where
+    DecimalPrecision<P>: ValidDecimalScale<S>,
+{
     fn encode(self) -> NumberValue {
         NumberValue::Fixed(self.coefficient().into(), S)
     }
 
     fn decode(value: NumberValue) -> Result<Self, ExecutionError> {
-        if !Self::__VALID_TYPE {
-            return Err(ExecutionError::InvalidDecimalType);
-        }
         Self::from_coefficient(value.coefficient(S)?.to_i128().ok_or(DecimalOverflow)?)
     }
 }

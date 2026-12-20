@@ -1,9 +1,14 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    marker::PhantomData,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, MapAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -14,7 +19,7 @@ use crate::{Schema, persistent_scalar::Value};
 
 type MigrationData = (Vec<(ObjectId, Value)>, Vec<TransformSpec>);
 
-const LOCK_MAGIC: &[u8; 8] = b"VTSLOCK1";
+const LOCK_MAGIC: &[u8; 8] = b"VTSLOCK2";
 const LOCK_HEADER_LEN: usize = 16;
 
 #[derive(Serialize, Deserialize)]
@@ -22,10 +27,48 @@ struct Lock<'a> {
     point: SchemaPoint,
     parent: Option<[u8; 32]>,
     logical: Cow<'a, LogicalSchema>,
+    #[serde(deserialize_with = "unique_history_tables")]
     tables: Cow<'a, BTreeMap<String, HistoryTable>>,
     descriptor: [u8; 32],
     body_hash: [u8; 32],
     body_len: usize,
+}
+
+// Serde's ordinary map decoding replaces earlier duplicate keys. Reject
+// those before validating the decoded history descriptor and its digest.
+pub(super) fn unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, V>(PhantomData<fn() -> (K, V)>);
+
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for UniqueMap<K, V> {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object with distinct keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry()? {
+                if map.insert(key, value).is_some() {
+                    return Err(A::Error::custom("duplicate history object key"));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap(PhantomData))
+}
+
+fn unique_history_tables<'de, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Cow<'a, BTreeMap<String, HistoryTable>>, D::Error> {
+    unique_map(deserializer).map(Cow::Owned)
 }
 
 impl SchemaHistory {
@@ -341,6 +384,117 @@ mod tests {
     #[allow(dead_code)]
     struct Shop {
         item: Item,
+    }
+
+    #[test]
+    fn duplicate_map_entries_are_rejected_before_history_validation() {
+        let lineage = Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+        let history = SchemaHistory::initial::<Shop>(lineage, 1).unwrap();
+        let lock = history.encode_lock();
+        let metadata_len = u64::from_le_bytes(lock[8..16].try_into().unwrap()) as usize;
+        let (metadata, body) = lock[LOCK_HEADER_LEN..].split_at(metadata_len);
+        let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
+        let text = serde_json::to_string(&metadata).unwrap();
+        for (name, value) in [
+            ("item", &metadata["logical"]["tables"]["item"]),
+            ("item", &metadata["tables"]["item"]),
+            (
+                "id",
+                &metadata["logical"]["tables"]["item"]["columns"]["id"],
+            ),
+            ("id", &metadata["tables"]["item"]["columns"]["id"]),
+        ] {
+            let entry = format!("\"{name}\":{}", serde_json::to_string(value).unwrap());
+            assert_eq!(text.matches(&entry).count(), 1);
+            let text = text.replacen(&entry, &format!("{entry},{entry}"), 1);
+            let mut duplicated = Vec::new();
+            duplicated.extend(LOCK_MAGIC);
+            duplicated.extend((text.len() as u64).to_le_bytes());
+            duplicated.extend(text.as_bytes());
+            duplicated.extend(body);
+            // The repeated entry has the same value, so an overwriting map
+            // decoder would leave a valid descriptor and unchanged body.
+            assert!(matches!(
+                decode(&duplicated),
+                Err(HistoryError::InvalidLock)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_layout_with_duplicate_names_cannot_become_a_lossy_history() {
+        use crate::{SchemaError, StoredTable, persistent::Layout};
+        #[derive(Table)]
+        struct Different {
+            label: String,
+        }
+
+        let mut layout =
+            Layout::unbound::<Shop>(&crate::membership::constraints::<Shop>(), true).unwrap();
+        layout
+            .tables
+            .push(StoredTable::__new::<Different>("r#item").unwrap());
+        assert_eq!(
+            LogicalSchema::from_layout(&layout).err(),
+            Some(SchemaError::DuplicateTableName("item".into()))
+        );
+    }
+
+    #[test]
+    fn a_lock_cannot_describe_noncanonical_or_duplicate_foreign_pairs() {
+        use crate::persistent::{ConstraintDefinition, ConstraintKind};
+        #[derive(Table)]
+        struct Parent {
+            #[vitreon(primary_key)]
+            tenant: i64,
+            #[vitreon(primary_key)]
+            id: i64,
+        }
+        #[derive(Table)]
+        #[vitreon(foreign_key((parent, tenant), (Parent::id, Parent::tenant)))]
+        struct Child {
+            tenant: i64,
+            parent: i64,
+        }
+        #[derive(Schema)]
+        #[allow(dead_code)]
+        struct Root {
+            child: Child,
+            parent: Parent,
+        }
+
+        let lineage = Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+        let canonical = SchemaHistory::initial::<Root>(lineage, 1).unwrap();
+        for duplicate in [false, true] {
+            let mut history = canonical.clone();
+            let mut reversed = history.logical.constraints[0].clone();
+            reversed.columns.reverse();
+            if let ConstraintKind::Foreign { columns, .. } = &mut reversed.kind {
+                columns.reverse();
+            }
+            if duplicate {
+                history.logical.constraints.push(reversed);
+                history
+                    .logical
+                    .constraints
+                    .sort_by(ConstraintDefinition::compare);
+            } else {
+                history.logical.constraints[0] = reversed;
+            }
+
+            // Repair the descriptor commitment and body checksum, so decoding
+            // fails on the logical constraint structure rather than framing.
+            let descriptor = history.fingerprint();
+            let body = history.bytes.to_mut();
+            let footer = body.len() - descriptor.len();
+            body[footer..].copy_from_slice(&descriptor);
+            history.body_hash = *blake3::hash(body).as_bytes();
+            let lock = Box::leak(history.encode_lock().into_boxed_slice());
+            assert!(matches!(
+                SchemaHistory::from_lock(lock),
+                Err(HistoryError::InvalidLock)
+            ));
+        }
     }
 
     #[test]

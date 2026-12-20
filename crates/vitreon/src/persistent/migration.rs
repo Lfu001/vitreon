@@ -315,7 +315,7 @@ impl MigrationSnapshot {
     ) -> Result<Data, MigrationError> {
         let mut previous = None;
         let mut history = plan.source.as_ref();
-        for step in &plan.steps {
+        for step in plan.steps() {
             let mut data = self.project(history, previous.as_ref(), step, affected, canceled)?;
             step.constraints.validate_all(&data)?;
             data.constraints = step.constraints.clone();

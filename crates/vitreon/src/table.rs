@@ -1,6 +1,9 @@
 //! Opt-in operations for Vitreon tables.
 
-use crate::{Delete, InsertBuilder, Query, Table};
+use crate::{
+    Delete, HasPrimaryKey, InsertBuilder, Query, ReplaceRow, Table,
+    record::{KeyShape, Record},
+};
 
 /// Start a relational operation on a table.
 ///
@@ -15,7 +18,19 @@ pub trait TableOperations: Table {
 
     /// Insert a row or replace the complete row with the same primary key.
     /// Batch input may contain each primary key at most once.
-    fn upsert() -> InsertBuilder<Self> {
+    ///
+    /// ```compile_fail,E0271
+    /// use vitreon::{Table, table::TableOperations};
+    ///
+    /// #[derive(Table)]
+    /// struct Item { count: i64 }
+    ///
+    /// let invalid = Item::upsert();
+    /// ```
+    fn upsert() -> InsertBuilder<Self, ReplaceRow>
+    where
+        <Self::__Fields as Record>::Key: KeyShape<Presence = HasPrimaryKey>,
+    {
         InsertBuilder::__upsert()
     }
 

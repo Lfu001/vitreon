@@ -60,7 +60,7 @@ impl<V: ScalarValue> HistoricalColumn<V> {
 impl<T: Table, V: ScalarValue> From<Column<T, V>> for HistoricalColumn<V> {
     fn from(column: Column<T, V>) -> Self {
         Self {
-            source: ColumnSource::Rust(TypeId::of::<T>(), column.name),
+            source: ColumnSource::Rust(TypeId::of::<T>(), column.name()),
             scalar: PhantomData,
         }
     }

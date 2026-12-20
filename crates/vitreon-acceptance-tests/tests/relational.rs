@@ -5,18 +5,19 @@
 use db::{self as vitreon, table::TableOperations};
 use futures::executor::block_on;
 use vitreon::{
-    AbortCause, Batch, CommitError, Constraints, CreateError, Database, Date, Decimal,
-    ExecutionError, Expr, F64, FullJoin, Group, InnerJoin, LeftJoin, Nulls, ParamLayout, Params,
-    Pipeline, PipelineDescriptor, PrepareError, ReadOperation, RightJoin, Schema, SchemaError,
-    SubmitError, Table, Target, Timestamp, Uuid, WriteOperation,
+    AbortCause, Batch, BatchedError, CommandError, Commands, CommitError, Database, Date, Decimal,
+    DecimalPrecision, ExecutionError, Expr, F64, FullJoin, Group, InnerJoin, LeftJoin, Nulls,
+    ParamLayout, Params, Pipeline, PipelineDescriptor, ReadOperation, RightJoin, Schema,
+    SubmitError, Table, Target, Timestamp, TransactionError, Uuid, ValidDecimalScale,
+    WriteOperation,
 };
 
-async fn database<S: Schema>() -> Database<S> {
+async fn database<S: Schema>() -> Database<S, db::ReadWrite, db::TemporaryStorage> {
     Database::create(&Target::temporary()).await.unwrap()
 }
 
-async fn read<S: Schema, P: Params, O: ReadOperation>(
-    db: &Database<S>,
+async fn read<S: Schema, P: Params, O: ReadOperation + vitreon::OperationFor<S, P, I>, I>(
+    db: &Database<S, db::ReadWrite, db::TemporaryStorage>,
     operation: O,
     params: P,
 ) -> Result<Vec<O::Row>, SubmitError> {
@@ -25,22 +26,36 @@ async fn read<S: Schema, P: Params, O: ReadOperation>(
         params: ParamLayout::new(),
     });
     let prepared = db.prepare(&pipeline).await.unwrap();
-    let mut tx = db.begin().await.unwrap();
-    let mut encoder = tx.encoder();
-    let ticket = encoder.read(prepared.bind(params).unwrap()).unwrap();
-    tx.submit(encoder.finish()).await?;
-    let mut result = tx.readback(ticket).await.unwrap();
-    let mut rows = Vec::new();
-    while let Some(row) = result.try_next().await.unwrap() {
-        rows.push(row);
+    let result = db
+        .transaction(async |tx| {
+            let tickets = tx
+                .submit(Commands::read(prepared.bind(params).unwrap()))
+                .await?;
+            let mut result = tx.readback(tickets.reads).await.unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = result.try_next().await.unwrap() {
+                rows.push(row);
+            }
+            drop(result);
+            Ok::<_, CommandError>(tx.complete(rows))
+        })
+        .await;
+    match result {
+        Ok(committed) => Ok(committed.value),
+        Err(TransactionError::Callback(CommandError::Execution(BatchedError::Submit(error)))) => {
+            Err(error)
+        }
+        Err(error) => panic!("unexpected read failure: {error}"),
     }
-    drop(result);
-    tx.commit().await.unwrap();
-    Ok(rows)
 }
 
-async fn write<S: Schema, P: Params, O: WriteOperation<Output = u64>>(
-    db: &Database<S>,
+async fn write<
+    S: Schema,
+    P: Params,
+    O: WriteOperation<Output = u64> + vitreon::OperationFor<S, P, I>,
+    I,
+>(
+    db: &Database<S, db::ReadWrite, db::TemporaryStorage>,
     operation: O,
     params: P,
 ) -> Result<u64, ExecutionError> {
@@ -49,19 +64,20 @@ async fn write<S: Schema, P: Params, O: WriteOperation<Output = u64>>(
         params: ParamLayout::new(),
     });
     let prepared = db.prepare(&pipeline).await.unwrap();
-    let mut tx = db.begin().await.unwrap();
-    let mut encoder = tx.encoder();
-    let ticket = encoder.write(prepared.bind(params).unwrap()).unwrap();
-    match tx.submit(encoder.finish()).await {
-        Ok(()) => Ok(tx.commit().await.unwrap().output(ticket).unwrap()),
-        Err(SubmitError::Aborted(cause)) => {
-            assert!(matches!(
-                tx.commit().await,
-                Err(CommitError::NotCommitted(AbortCause::Execution(error))) if error == cause
-            ));
-            Err(cause)
-        }
-        Err(error) => panic!("unexpected submission failure: {error}"),
+    let result = db
+        .transaction(async |tx| {
+            let tickets = tx
+                .submit(Commands::write(prepared.bind(params).unwrap()))
+                .await?;
+            Ok::<_, CommandError>(tickets.writes.finish())
+        })
+        .await;
+    match result {
+        Ok(committed) => Ok(committed.outputs),
+        Err(TransactionError::Callback(CommandError::Execution(BatchedError::Submit(
+            SubmitError::Aborted(cause),
+        )))) => Err(cause),
+        Err(error) => panic!("unexpected write failure: {error}"),
     }
 }
 
@@ -92,7 +108,7 @@ struct Threshold {
     value: i32,
 }
 
-async fn catalog() -> Database<Catalog> {
+async fn catalog() -> Database<Catalog, db::ReadWrite, db::TemporaryStorage> {
     let db = database().await;
     let items = [
         (10, Some(2), 2),
@@ -146,17 +162,22 @@ fn point_range_and_ordered_pages() {
         });
         let point = db.prepare(&point).await.unwrap();
         for (value, expected) in [(10, vec![(10, 2)]), (999, vec![])] {
-            let mut tx = db.begin().await.unwrap();
-            let mut encoder = tx.encoder();
-            let ticket = encoder
-                .read(point.bind(Threshold { value }).unwrap())
-                .unwrap();
-            tx.submit(encoder.finish()).await.unwrap();
-            let mut rows = tx.readback(ticket).await.unwrap();
-            for row in expected {
-                assert_eq!(rows.try_next().await.unwrap(), Some(row));
-            }
-            assert_eq!(rows.try_next().await.unwrap(), None);
+            db.transaction(async |tx| {
+                let ticket = tx
+                    .submit(Commands::read(point.bind(Threshold { value }).unwrap()))
+                    .await?
+                    .reads;
+                {
+                    let mut rows = tx.readback(ticket).await.unwrap();
+                    for row in expected {
+                        assert_eq!(rows.try_next().await.unwrap(), Some(row));
+                    }
+                    assert_eq!(rows.try_next().await.unwrap(), None);
+                }
+                Ok::<_, CommandError>(tx.complete(()))
+            })
+            .await
+            .unwrap();
         }
         for (value, expected) in [
             (1, vec![]),
@@ -356,22 +377,65 @@ fn joins_use_three_valued_on_and_type_the_missing_side_as_nullable() {
                 .order_by(Full::left(Item::id).asc_nulls(Nulls::Last));
             assert_eq!(read(&db, full, ()).await.unwrap(), expected);
         }
+    });
+}
 
-        #[derive(Schema)]
-        struct ItemsOnly {
-            items: Item,
+#[test]
+fn a_joined_aggregate_shares_one_parameter_layout_through_its_source_and_expressions() {
+    #[derive(Params)]
+    struct Filter {
+        min_item: i64,
+        min_tag: i64,
+        floor: i64,
+    }
+
+    fn item_range(slot: db::Param<i64, Filter>) -> Expr<Item, bool, db::Uses<Filter>> {
+        Item::id.ge(slot)
+    }
+
+    block_on(async {
+        let db = catalog().await;
+        let params = Filter::layout();
+        let p = params.slots();
+        type Pair = InnerJoin<Item, Tag>;
+        type ByBucket = Group<Pair, Option<i32>>;
+        let matching = Pair::left(Item::bucket).eq(Pair::right(Tag::bucket));
+        let operation = Item::query()
+            .filter(item_range(p.min_item))
+            .inner_join(Tag::query().filter(Tag::id.ge(p.min_tag)), matching)
+            .group_by(Pair::left(Item::bucket))
+            .having(ByBucket::count_all().ge(p.floor))
+            .select((
+                ByBucket::keys(),
+                ByBucket::sum(Pair::right(Tag::id) + p.floor),
+            ))
+            .order_by(Expr::<ByBucket, i64, _>::from(p.floor).asc());
+        let pipeline = Pipeline::new(PipelineDescriptor { operation, params });
+        let prepared = db.prepare(&pipeline).await.unwrap();
+        for (min_item, min_tag, floor, expected) in [
+            (20, 100, 1, Some((Some(1), Some(406)))),
+            (40, 101, 1, Some((Some(1), Some(102)))),
+            (40, 101, 2, None),
+        ] {
+            db.transaction(async |tx| {
+                let bound = prepared
+                    .bind(Filter {
+                        min_item,
+                        min_tag,
+                        floor,
+                    })
+                    .unwrap();
+                let ticket = tx.submit(Commands::read(bound)).await?.reads;
+                {
+                    let mut rows = tx.readback(ticket).await.unwrap();
+                    assert_eq!(rows.try_next().await.unwrap(), expected);
+                    assert_eq!(rows.try_next().await.unwrap(), None);
+                }
+                Ok::<_, CommandError>(tx.complete(()))
+            })
+            .await
+            .unwrap();
         }
-        let db = database::<ItemsOnly>().await;
-        let pipeline = Pipeline::<ItemsOnly>::new(PipelineDescriptor {
-            operation: Item::query()
-                .inner_join(Tag::query(), on)
-                .select(Inner::left(Item::id)),
-            params: ParamLayout::<()>::new(),
-        });
-        assert!(matches!(
-            db.prepare(&pipeline).await,
-            Err(PrepareError::TableNotInSchema)
-        ));
     });
 }
 
@@ -411,7 +475,7 @@ fn grouping_distinct_and_aggregates_treat_null_as_specified() {
                 continue;
             }
             let is_some = !Item::bucket.is_null();
-            let value = is_some.case::<Option<i64>>(Item::quantity.nullable(), None::<i64>);
+            let value = is_some.case(Item::quantity.nullable(), None::<i64>);
             let query = source.aggregate().select((
                 Whole::count_all(),
                 Whole::count(value.clone()),
@@ -497,7 +561,10 @@ fn float(value: f64) -> F64 {
     F64::new(value).unwrap()
 }
 
-fn decimal<const P: u32, const S: u32>(coefficient: i128) -> Decimal<P, S> {
+fn decimal<const P: u32, const S: u32>(coefficient: i128) -> Decimal<P, S>
+where
+    DecimalPrecision<P>: ValidDecimalScale<S>,
+{
     Decimal::from_coefficient(coefficient).unwrap()
 }
 
@@ -603,10 +670,6 @@ fn approved_types_round_trip_and_share_comparison_rules() {
 
         for (predicate, expected) in [
             (Scalars::flag.eq(true), vec![2, 3]),
-            (
-                Scalars::long.ge(Threshold::layout().slots().value),
-                vec![2, 3, 4],
-            ),
             (Scalars::decimal.lt(decimal::<38, 4>(1)), vec![1, 3]),
             (Scalars::float.eq(float(-0.0)), vec![1, 2]),
             (Scalars::text.eq("é".to_owned()), vec![4]),
@@ -622,10 +685,7 @@ fn approved_types_round_trip_and_share_comparison_rules() {
             let query = Scalars::select(Scalars::id)
                 .filter(predicate)
                 .order_by(Scalars::id.asc());
-            assert_eq!(
-                read(&db, query, Threshold { value: 0 }).await.unwrap(),
-                expected
-            );
+            assert_eq!(read(&db, query, ()).await.unwrap(), expected);
         }
         let zeros = Scalars::select(Scalars::float)
             .filter(Scalars::float.eq(float(0.0)))
@@ -635,14 +695,6 @@ fn approved_types_round_trip_and_share_comparison_rules() {
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(F64::try_from(invalid), Err(ExecutionError::NonFiniteFloat));
         }
-        assert_eq!(
-            Decimal::<39, 0>::from_coefficient(1),
-            Err(ExecutionError::InvalidDecimalType)
-        );
-        assert_eq!(
-            Decimal::<2, 3>::from_coefficient(1),
-            Err(ExecutionError::InvalidDecimalType)
-        );
         let limit = 10_i128.pow(38);
         assert_eq!(decimal::<38, 0>(limit - 1).coefficient(), limit - 1);
         for value in [limit, -limit, i128::MIN] {
@@ -651,48 +703,157 @@ fn approved_types_round_trip_and_share_comparison_rules() {
                 Err(ExecutionError::DecimalOverflow)
             );
         }
+        let query = Scalars::select(Scalars::id)
+            .filter(Scalars::long.ge(Threshold::layout().slots().value))
+            .order_by(Scalars::id.asc());
+        assert_eq!(
+            read(&db, query, Threshold { value: 0 }).await.unwrap(),
+            [2, 3, 4]
+        );
+    });
+}
+
+#[test]
+fn distinct_check_expression_trees_preserve_arithmetic_grouping() {
+    #[derive(Table, Params)]
+    #[vitreon(check(((Self::left + Self::middle) * Self::right).ge(9_i64)))]
+    #[vitreon(check((Self::left + Self::middle * Self::right).ge(9_i64)))]
+    struct Calculation {
+        left: i64,
+        middle: i64,
+        right: i64,
+    }
+
+    #[derive(Schema)]
+    struct Calculations {
+        rows: Calculation,
+    }
+
+    block_on(async {
+        let db = database::<Calculations>().await;
+        for (row, valid) in [
+            (
+                Calculation {
+                    left: 3,
+                    middle: 2,
+                    right: 3,
+                },
+                true,
+            ),
+            (
+                Calculation {
+                    left: 1,
+                    middle: 2,
+                    right: 3,
+                },
+                false,
+            ),
+            (
+                Calculation {
+                    left: 10,
+                    middle: -3,
+                    right: -2,
+                },
+                false,
+            ),
+        ] {
+            let result = write(
+                &db,
+                Calculation::insert().values(Calculation::layout().slots()),
+                row,
+            )
+            .await;
+            if valid {
+                assert_eq!(result, Ok(1));
+            } else {
+                assert!(matches!(result, Err(ExecutionError::CheckViolation(_))));
+            }
+        }
+    });
+}
+
+#[test]
+fn typed_check_literals_preserve_nullable_comparisons_and_scalar_values() {
+    type Count = i64;
+
+    #[derive(Table, Params)]
+    #[vitreon(check(Self::quantity.ge(Self::minimum)))]
+    #[vitreon(check(Self::flag.or(Self::label.eq("alternate".to_owned()))))]
+    #[vitreon(check(Self::nullable.ne(None::<i64>).or(Self::nullable.is_null().nullable())))]
+    pub struct Item {
+        #[vitreon(check(ge(2)), check(ge(0_i64)))]
+        quantity: Count,
+        minimum: i32,
+        #[vitreon(check(ne(r"forbidden")))]
+        label: String,
+        flag: bool,
+        #[vitreon(check(ge(Some(-1_i64))))]
+        nullable: Option<i64>,
+    }
+
+    #[derive(Schema)]
+    struct Items {
+        rows: Item,
+    }
+
+    block_on(async {
+        let db = database::<Items>().await;
+        for (quantity, minimum, label, flag, nullable, valid) in [
+            (2, 1, "good", true, None, true),
+            (2, 2, "alternate", false, Some(-1), true),
+            (1, 1, "good", true, None, false),
+            (2, 3, "good", true, None, false),
+            (2, 1, "forbidden", true, None, false),
+            (2, 1, "good", false, None, false),
+            (2, 1, "good", true, Some(-2), false),
+        ] {
+            let row = Item {
+                quantity,
+                minimum,
+                label: label.into(),
+                flag,
+                nullable,
+            };
+            let result = write(&db, Item::insert().values(Item::layout().slots()), row).await;
+            if valid {
+                assert_eq!(result, Ok(1));
+            } else {
+                assert!(matches!(result, Err(ExecutionError::CheckViolation(_))));
+            }
+        }
     });
 }
 
 #[derive(Table, Params)]
 struct Parent {
     #[vitreon(primary_key)]
-    tenant: Option<i32>,
+    tenant: i32,
     #[vitreon(primary_key)]
     id: i64,
+    #[vitreon(unique)]
     code: Option<i64>,
 }
 
 #[derive(Table, Params)]
+#[vitreon(foreign_key((parent, tenant), (Parent::id, Parent::tenant)))]
 struct Child {
     #[vitreon(primary_key)]
     id: i64,
     tenant: Option<i32>,
     parent: Option<i64>,
+    #[vitreon(references(Parent::code))]
     code: Option<i64>,
+    #[vitreon(check(gt(0_i64)))]
     score: Option<i64>,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = relationships)]
 struct Relationships {
     parents: Parent,
     children: Child,
 }
 
-fn relationships() -> Constraints {
-    Constraints::new()
-        .foreign_key(
-            "parent_key",
-            (Child::tenant, Child::parent),
-            (Parent::tenant, Parent::id),
-        )
-        .foreign_key("parent_code", Child::code, Parent::code)
-        .unique("parent_code_unique", Parent::code)
-        .check("positive_score", Child::score.gt(0_i64))
-}
-
-fn parent(tenant: Option<i32>, id: i64, code: Option<i64>) -> Parent {
+fn parent(tenant: i32, id: i64, code: Option<i64>) -> Parent {
     Parent { tenant, id, code }
 }
 
@@ -717,18 +878,17 @@ fn each_constraint_accepts_valid_sets_and_rejects_violations() {
     block_on(async {
         let db = database::<Relationships>().await;
         for (row, expected) in [
-            (parent(Some(1), 1, Some(10)), Ok(1)),
-            (parent(Some(1), 2, Some(20)), Ok(1)),
-            (parent(Some(1), 3, None), Ok(1)),
-            (parent(Some(2), 3, None), Ok(1)),
+            (parent(1, 1, Some(10)), Ok(1)),
+            (parent(1, 2, Some(20)), Ok(1)),
+            (parent(1, 3, None), Ok(1)),
+            (parent(2, 3, None), Ok(1)),
             (
-                parent(Some(1), 1, Some(99)),
+                parent(1, 1, Some(99)),
                 Err(ExecutionError::DuplicatePrimaryKey),
             ),
-            (parent(None, 5, None), Err(ExecutionError::NullPrimaryKey)),
             (
-                parent(Some(1), 5, Some(20)),
-                Err(ExecutionError::UniqueViolation("parent_code_unique")),
+                parent(1, 5, Some(20)),
+                Err(ExecutionError::UniqueViolation("Parent(code)")),
             ),
         ] {
             assert_eq!(
@@ -742,15 +902,19 @@ fn each_constraint_accepts_valid_sets_and_rejects_violations() {
             (child(3, Some(999), None, None, None), Ok(1)),
             (
                 child(4, Some(1), Some(999), None, None),
-                Err(ExecutionError::ForeignKeyViolation("parent_key")),
+                Err(ExecutionError::ForeignKeyViolation(
+                    "Child(parent, tenant) -> Parent(id, tenant)",
+                )),
             ),
             (
                 child(4, None, None, Some(999), None),
-                Err(ExecutionError::ForeignKeyViolation("parent_code")),
+                Err(ExecutionError::ForeignKeyViolation(
+                    "Child(code) -> Parent(code)",
+                )),
             ),
             (
                 child(4, None, None, None, Some(-1)),
-                Err(ExecutionError::CheckViolation("positive_score")),
+                Err(ExecutionError::CheckViolation("Child(score) gt(0_i64)")),
             ),
         ] {
             assert_eq!(
@@ -760,7 +924,9 @@ fn each_constraint_accepts_valid_sets_and_rejects_violations() {
         }
         assert_eq!(
             write(&db, Parent::delete().filter(Parent::id.eq(1)), ()).await,
-            Err(ExecutionError::ForeignKeyViolation("parent_key"))
+            Err(ExecutionError::ForeignKeyViolation(
+                "Child(parent, tenant) -> Parent(id, tenant)"
+            ))
         );
         assert_eq!(
             write(
@@ -769,7 +935,9 @@ fn each_constraint_accepts_valid_sets_and_rejects_violations() {
                 ()
             )
             .await,
-            Err(ExecutionError::ForeignKeyViolation("parent_key"))
+            Err(ExecutionError::ForeignKeyViolation(
+                "Child(parent, tenant) -> Parent(id, tenant)"
+            ))
         );
         assert_eq!(
             write(
@@ -780,18 +948,9 @@ fn each_constraint_accepts_valid_sets_and_rejects_violations() {
                 ()
             )
             .await,
-            Err(ExecutionError::ForeignKeyViolation("parent_code"))
-        );
-        assert_eq!(
-            write(
-                &db,
-                Parent::update()
-                    .filter(Parent::id.eq(2))
-                    .set(Parent::tenant, None),
-                ()
-            )
-            .await,
-            Err(ExecutionError::NullPrimaryKey)
+            Err(ExecutionError::ForeignKeyViolation(
+                "Child(code) -> Parent(code)"
+            ))
         );
         assert_eq!(
             write(
@@ -819,10 +978,7 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
             write(
                 &db,
                 Parent::insert().batch(),
-                Batch::new(vec![
-                    parent(Some(1), 1, Some(10)),
-                    parent(Some(1), 2, Some(20)),
-                ])
+                Batch::new(vec![parent(1, 1, Some(10)), parent(1, 2, Some(20))])
             )
             .await,
             Ok(2)
@@ -854,9 +1010,9 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
                 &db,
                 replace,
                 Batch::new(vec![
-                    parent(Some(1), 1, Some(10)),
-                    parent(Some(1), 2, Some(20)),
-                    parent(Some(1), 3, Some(30)),
+                    parent(1, 1, Some(10)),
+                    parent(1, 2, Some(20)),
+                    parent(1, 3, Some(30)),
                 ])
             )
             .await,
@@ -866,7 +1022,7 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
             write(
                 &db,
                 Parent::upsert().values(Parent::layout().slots()),
-                parent(Some(1), 3, Some(33))
+                parent(1, 3, Some(33))
             )
             .await,
             Ok(1)
@@ -874,12 +1030,12 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
 
         for (rows, expected) in [
             (
-                vec![parent(Some(1), 1, Some(91)), parent(Some(1), 1, Some(10))],
+                vec![parent(1, 1, Some(91)), parent(1, 1, Some(10))],
                 ExecutionError::DuplicatePrimaryKey,
             ),
             (
-                vec![parent(Some(1), 1, Some(91))],
-                ExecutionError::ForeignKeyViolation("parent_code"),
+                vec![parent(1, 1, Some(91))],
+                ExecutionError::ForeignKeyViolation("Child(code) -> Parent(code)"),
             ),
         ] {
             assert_eq!(
@@ -890,7 +1046,7 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
 
         let bad_set = Parent::update()
             .filter(Parent::id.le(2))
-            .set(Parent::code, Some(80_i64));
+            .set(Parent::code, (Parent::id + 80_i64).nullable());
         let repair = Parent::update().set(
             Parent::code,
             (Expr::<Parent, i64>::literal(10) * Parent::id).nullable(),
@@ -909,31 +1065,30 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
             params: ParamLayout::<()>::new(),
         });
         let prior_write = db.prepare(&prior_write).await.unwrap();
-        let mut tx = db.begin().await.unwrap();
-        let mut encoder = tx.encoder();
-        encoder.write(prior_write.bind(()).unwrap()).unwrap();
-        tx.submit(encoder.finish()).await.unwrap();
-        let mut encoder = tx.encoder();
-        encoder.write(bad.bind(()).unwrap()).unwrap();
-        encoder.write(repair.bind(()).unwrap()).unwrap();
-        let failure = ExecutionError::UniqueViolation("parent_code_unique");
-        // Both parents are changed by the bad command. The FK may be detected
-        // first because the registry checks affected declarations in order.
-        let cause = ExecutionError::ForeignKeyViolation("parent_code");
-        assert_eq!(
-            tx.submit(encoder.finish()).await,
-            Err(SubmitError::Aborted(cause.clone()))
-        );
-        assert_eq!(
-            tx.submit(tx.encoder().finish()).await,
-            Err(SubmitError::Aborted(cause.clone()))
-        );
-        assert!(
-            matches!(tx.commit().await, Err(CommitError::NotCommitted(AbortCause::Execution(error))) if error == cause)
-        );
+        let failure = ExecutionError::UniqueViolation("Parent(code)");
+        let cause = ExecutionError::ForeignKeyViolation("Child(code) -> Parent(code)");
+        let result = db.transaction(async |tx| {
+            tx.submit(Commands::write(prior_write.bind(()).unwrap())).await?;
+            let bad_then_repair = Commands::write(bad.bind(()).unwrap())
+                .and(Commands::write(repair.bind(()).unwrap()));
+            for error in [tx.submit(bad_then_repair).await.err(), tx.submit(Commands::empty()).await.err()] {
+                assert!(matches!(
+                    error,
+                    Some(CommandError::Execution(BatchedError::Submit(SubmitError::Aborted(error))))
+                        if error == cause
+                ));
+            }
+            Ok::<_, CommandError>(tx.complete(()))
+        }).await;
+        assert!(matches!(
+            result,
+            Err(TransactionError::Commit {
+                source: CommitError::NotCommitted(AbortCause::Execution(error)), ..
+            }) if error == cause
+        ));
         for (rows, expected) in [
             (
-                vec![parent(Some(1), 4, Some(44)), parent(Some(1), 5, Some(44))],
+                vec![parent(1, 4, Some(44)), parent(1, 5, Some(44))],
                 Err(failure),
             ),
             (vec![], Ok(0)),
@@ -960,100 +1115,6 @@ fn set_mutations_validate_the_complete_candidate_and_abort_previous_commands() {
                 .unwrap(),
             [1, 2]
         );
-    });
-}
-
-#[test]
-fn schema_and_prepare_reject_invalid_constraint_and_expression_references() {
-    block_on(async {
-        #[derive(Schema)]
-        #[vitreon(constraints = invalid)]
-        struct Bad {
-            parents: Parent,
-            child: Child,
-        }
-        fn invalid() -> Constraints {
-            Constraints::new().foreign_key("undeclared", Child::code, Parent::code)
-        }
-        #[derive(Schema)]
-        #[vitreon(constraints = invalid_check)]
-        struct BadCheck {
-            parents: Parent,
-        }
-        fn invalid_check() -> Constraints {
-            Constraints::new().check(
-                "parameter",
-                Parent::id.eq(Threshold::layout().slots().value),
-            )
-        }
-        #[derive(Schema)]
-        #[vitreon(constraints = invalid)]
-        struct BadMembership {
-            child: Child,
-        }
-        let target = Target::temporary();
-        assert!(matches!(
-            Database::<Bad>::create(&target).await,
-            Err(CreateError::InvalidSchema(
-                SchemaError::ForeignTargetNotUnique("undeclared")
-            ))
-        ));
-        assert!(matches!(
-            Database::<BadCheck>::create(&target).await,
-            Err(CreateError::InvalidSchema(SchemaError::CheckUsesParams(
-                "parameter"
-            )))
-        ));
-        assert!(matches!(
-            Database::<BadMembership>::create(&target).await,
-            Err(CreateError::InvalidSchema(
-                SchemaError::ConstraintTableMissing("undeclared")
-            ))
-        ));
-        Database::<Relationships>::create(&target).await.unwrap();
-        let db = database::<Catalog>().await;
-        let parameter = Threshold::layout().slots().value;
-        let prepare = |operation| {
-            Pipeline::<Catalog>::new(PipelineDescriptor {
-                operation,
-                params: ParamLayout::<()>::new(),
-            })
-        };
-        let projection = prepare(Item::select(Expr::<Item, i32>::from(parameter)));
-        let order =
-            prepare(Item::select(parameter).order_by(Expr::<Item, i32>::from(parameter).asc()));
-        for query in [projection, order] {
-            assert!(matches!(
-                db.prepare(&query).await,
-                Err(PrepareError::ParameterLayoutMismatch)
-            ));
-        }
-        let batch = Pipeline::<Catalog>::new(PipelineDescriptor {
-            operation: Item::insert().batch(),
-            params: Batch::<Tag>::layout(),
-        });
-        assert!(matches!(
-            db.prepare(&batch).await,
-            Err(PrepareError::ParameterLayoutMismatch)
-        ));
-
-        #[derive(Table)]
-        struct Keyless {
-            value: i64,
-        }
-        #[derive(Schema)]
-        struct HasKeyless {
-            rows: Keyless,
-        }
-        let db = database::<HasKeyless>().await;
-        let upsert = Pipeline::<HasKeyless>::new(PipelineDescriptor {
-            operation: Keyless::upsert().batch(),
-            params: Batch::<Keyless>::layout(),
-        });
-        assert!(matches!(
-            db.prepare(&upsert).await,
-            Err(PrepareError::MissingPrimaryKey)
-        ));
     });
 }
 
@@ -1117,9 +1178,9 @@ fn three_valued_truth_tables_short_circuit_and_case() {
             let c = Expr::<Item, Option<bool>>::literal(condition);
             let failing = Item::quantity / 0;
             let value = if condition == Some(true) {
-                c.clone().case::<i64>(7, failing)
+                c.clone().case(7, failing)
             } else {
-                c.clone().case::<i64>(failing, 7)
+                c.clone().case(failing, 7)
             };
             assert_eq!(
                 read(&db, Item::select((value, !c)).page(0, 1), ()).await,
@@ -1284,41 +1345,31 @@ fn arithmetic_errors_and_exact_casts_flow_through_execution() {
 }
 
 #[test]
-fn invalid_decimal_definitions_cannot_be_used_as_columns_or_parameters() {
+fn decimal_values_and_nulls_are_supported_in_columns_parameters_and_literals() {
     block_on(async {
-        #[derive(Table)]
-        struct Invalid {
-            amount: Option<Decimal<2, 3>>,
+        #[derive(Table, Params)]
+        struct Price {
+            amount: Option<Decimal<38, 38>>,
         }
         #[derive(Schema)]
-        struct Bad {
-            rows: Invalid,
+        struct Prices {
+            prices: Price,
         }
-        assert!(matches!(
-            Database::<Bad>::create(&Target::temporary()).await,
-            Err(CreateError::InvalidSchema(SchemaError::InvalidColumnType {
-                column: "amount",
-                ..
-            }))
-        ));
-        #[derive(Params)]
-        struct InvalidInput {
-            amount: Option<Decimal<39, 0>>,
-        }
-        let params = InvalidInput::layout();
-        let db = catalog().await;
-        let query = Pipeline::<Catalog>::new(PipelineDescriptor {
-            operation: Item::select(params.slots().amount),
-            params,
-        });
-        assert!(matches!(
-            db.prepare(&query).await,
-            Err(PrepareError::InvalidParameterType("amount"))
-        ));
-        let invalid_literal = Expr::<Item, Option<Decimal<2, 3>>>::literal(None);
+        let db = database::<Prices>().await;
+        let amount = Some(decimal(-1));
         assert_eq!(
-            read(&db, Item::select(invalid_literal), ()).await,
-            Err(SubmitError::Aborted(ExecutionError::InvalidDecimalType))
+            write(
+                &db,
+                Price::insert().values(Price::layout().slots()),
+                Price { amount },
+            )
+            .await,
+            Ok(1)
+        );
+        let null = Expr::<Price, Option<Decimal<38, 38>>>::literal(None);
+        assert_eq!(
+            read(&db, Price::select((Price::amount, null)), ()).await,
+            Ok(vec![(amount, None)])
         );
     });
 }
@@ -1551,6 +1602,11 @@ fn foreign_keys_can_reference_wide_primary_keys() {
         }
 
         #[derive(Table)]
+        #[vitreon(foreign_key(
+            (a, b, c, d, e, f, g),
+            (WidePrimary::a, WidePrimary::b, WidePrimary::c, WidePrimary::d,
+             WidePrimary::e, WidePrimary::f, WidePrimary::g),
+        ))]
         struct WideReference {
             a: i64,
             b: i64,
@@ -1562,34 +1618,9 @@ fn foreign_keys_can_reference_wide_primary_keys() {
         }
 
         #[derive(Schema)]
-        #[vitreon(constraints = relationships)]
         struct WideSchema {
             targets: WidePrimary,
             references: WideReference,
-        }
-
-        fn relationships() -> Constraints {
-            Constraints::new().foreign_key(
-                "wide_reference",
-                (
-                    (WideReference::a, WideReference::b, WideReference::c),
-                    (
-                        WideReference::d,
-                        WideReference::e,
-                        WideReference::f,
-                        WideReference::g,
-                    ),
-                ),
-                (
-                    (WidePrimary::a, WidePrimary::b, WidePrimary::c),
-                    (
-                        WidePrimary::d,
-                        WidePrimary::e,
-                        WidePrimary::f,
-                        WidePrimary::g,
-                    ),
-                ),
-            )
         }
 
         let db = database::<WideSchema>().await;
@@ -1616,7 +1647,9 @@ fn foreign_keys_can_reference_wide_primary_keys() {
             (7, Ok(1)),
             (
                 8,
-                Err(ExecutionError::ForeignKeyViolation("wide_reference")),
+                Err(ExecutionError::ForeignKeyViolation(
+                    "WideReference(a, b, c, d, e, f, g) -> WidePrimary(a, b, c, d, e, f, g)",
+                )),
             ),
         ] {
             let reference = WideReference {
@@ -1648,15 +1681,12 @@ fn a_batch_can_create_its_own_foreign_key_targets() {
         struct Node {
             #[vitreon(primary_key)]
             id: i64,
+            #[vitreon(references(Self::id))]
             parent: Option<i64>,
         }
         #[derive(Schema)]
-        #[vitreon(constraints = hierarchy)]
         struct Tree {
             nodes: Node,
-        }
-        fn hierarchy() -> Constraints {
-            Constraints::new().foreign_key("node_parent", Node::parent, Node::id)
         }
 
         let db = database::<Tree>().await;
@@ -1673,7 +1703,9 @@ fn a_batch_can_create_its_own_foreign_key_targets() {
         assert_eq!(write(&db, Node::insert().batch(), batch).await, Ok(2));
         assert_eq!(
             write(&db, Node::delete().filter(Node::id.eq(2)), ()).await,
-            Err(ExecutionError::ForeignKeyViolation("node_parent"))
+            Err(ExecutionError::ForeignKeyViolation(
+                "Node(parent) -> Node(id)"
+            ))
         );
         assert_eq!(write(&db, Node::delete(), ()).await, Ok(2));
     });

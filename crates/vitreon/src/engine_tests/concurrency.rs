@@ -11,10 +11,10 @@ use std::{
 };
 
 use db::{
-    AbortCause, Bound, CommitError, Constraints, Database, ExecutionError, Expr, Operation,
-    ParamLayout, Params, Pipeline, PipelineDescriptor, PrepareError, Prepared, Query,
-    ReadOperation, ReadTicket, RecordError, RetryPolicy, Schema, Select, SubmitError, Table,
-    Target, Transaction, Update, WriteOperation, WriteTicket, table::TableOperations,
+    AbortCause, Bound, CommitError, Database, ExecutionError, Expr, ParamLayout, Params, Pipeline,
+    PipelineDescriptor, Prepared, Query, ReadOperation, ReadTicket, RecordError, RetryPolicy,
+    Schema, SubmitError, Table, Target, Transaction, Update, WriteOperation, WriteTicket,
+    table::TableOperations,
 };
 use futures::executor::block_on;
 
@@ -22,6 +22,7 @@ use futures::executor::block_on;
 struct Item {
     #[vitreon(primary_key)]
     id: i64,
+    #[vitreon(unique)]
     code: i64,
     amount: i64,
 }
@@ -30,6 +31,7 @@ struct Item {
 struct Note {
     #[vitreon(primary_key)]
     id: i64,
+    #[vitreon(references(Item::id))]
     item: i64,
 }
 
@@ -48,7 +50,6 @@ struct Label {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints)]
 #[allow(dead_code)]
 struct Shop {
     items: Item,
@@ -57,14 +58,8 @@ struct Shop {
     labels: Label,
 }
 
-fn constraints() -> Constraints {
-    Constraints::new()
-        .unique("item_code", Item::code)
-        .foreign_key("note_item", Note::item, Item::id)
-}
-
-async fn prepare<P: Params, O: Operation>(
-    db: &Database<Shop>,
+async fn prepare<P: Params, O: db::OperationFor<Shop, P, I>, I>(
+    db: &Database<Shop, impl db::AccessMode, db::TemporaryStorage>,
     operation: O,
 ) -> Prepared<Shop, P, O> {
     db.prepare(&Pipeline::<Shop>::new(PipelineDescriptor {
@@ -75,7 +70,10 @@ async fn prepare<P: Params, O: Operation>(
     .unwrap()
 }
 
-async fn setup() -> (Target, Database<Shop>) {
+async fn setup() -> (
+    Target<db::TemporaryStorage>,
+    Database<Shop, db::ReadWrite, db::TemporaryStorage>,
+) {
     let target = Target::temporary();
     let db = Database::create(&target).await.unwrap();
     let insert = prepare(&db, Item::insert().values(Item::layout().slots())).await;
@@ -140,23 +138,30 @@ async fn collect<R: Send + Sync + 'static>(
     rows
 }
 
-async fn item_amount(db: &Database<Shop>, id: i64) -> Vec<i64> {
-    let get = prepare::<(), _>(db, Item::select(Item::amount).filter(Item::id.eq(id))).await;
+async fn item_amount(
+    db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>,
+    id: i64,
+) -> Vec<i64> {
+    let get = prepare::<(), _, _>(db, Item::select(Item::amount).filter(Item::id.eq(id))).await;
     let mut tx = db.begin().await.unwrap();
     let result = read(&mut tx, get.bind(()).unwrap()).await;
     tx.commit().await.unwrap();
     result
 }
 
-async fn counter_value(db: &Database<Shop>) -> Vec<i64> {
-    let get = prepare::<(), _>(db, Counter::select(Counter::value)).await;
+async fn counter_value(db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>) -> Vec<i64> {
+    let get = prepare::<(), _, _>(db, Counter::select(Counter::value)).await;
     let mut tx = db.begin().await.unwrap();
     let result = read(&mut tx, get.bind(()).unwrap()).await;
     tx.commit().await.unwrap();
     result
 }
 
-async fn set_item(db: &Database<Shop>, id: i64, amount: i64) -> Prepared<Shop, (), Update<Item>> {
+async fn set_item(
+    db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>,
+    id: i64,
+    amount: i64,
+) -> Prepared<Shop, (), Update<Item>> {
     prepare(
         db,
         Item::update()
@@ -171,9 +176,9 @@ fn point_reads_prevent_write_skew_on_distinct_rows() {
     block_on(async {
         let (_, db) = setup().await;
         let get_first =
-            prepare::<(), _>(&db, Item::select(Item::amount).filter(Item::id.eq(1))).await;
+            prepare::<(), _, _>(&db, Item::select(Item::amount).filter(Item::id.eq(1))).await;
         let get_second =
-            prepare::<(), _>(&db, Item::select(Item::amount).filter(Item::id.eq(2))).await;
+            prepare::<(), _, _>(&db, Item::select(Item::amount).filter(Item::id.eq(2))).await;
         let clear_first = set_item(&db, 1, 0).await;
         let clear_second = set_item(&db, 2, 0).await;
 
@@ -198,7 +203,7 @@ fn independent_table_commits_preserve_both_transactions_without_retry() {
     block_on(async {
         let (_, db) = setup().await;
         let set = set_item(&db, 1, 7).await;
-        let mark = prepare::<(), _>(&db, Counter::update().set(Counter::value, 1)).await;
+        let mark = prepare::<(), _, _>(&db, Counter::update().set(Counter::value, 1)).await;
         let mut first = db
             .begin_with_retry_policy(RetryPolicy::new(0))
             .await
@@ -229,10 +234,10 @@ fn absent_point_range_and_unique_key_queries_detect_phantoms() {
             (Query::lookup(Item::code, bound).select(Item::id), 103),
         ] {
             let (_, db) = setup().await;
-            let find = prepare::<i64, _>(&db, query).await;
+            let find = prepare::<i64, _, _>(&db, query).await;
             let insert = prepare(&db, Item::insert().values(Item::layout().slots())).await;
-            let count = prepare::<(), _>(&db, Counter::select(Counter::value)).await;
-            let mark = prepare::<(), _>(&db, Counter::update().set(Counter::value, 1)).await;
+            let count = prepare::<(), _, _>(&db, Counter::select(Counter::value)).await;
+            let mark = prepare::<(), _, _>(&db, Counter::update().set(Counter::value, 1)).await;
             let mut reader = db.begin().await.unwrap();
             let mut writer = db.begin().await.unwrap();
             assert!(read(&mut reader, find.bind(key).unwrap()).await.is_empty());
@@ -267,10 +272,10 @@ fn secondary_index_read_detects_a_concurrent_key_change() {
         let (_, db) = setup().await;
         let bound = ParamLayout::<i64>::new().slots();
         let lookup =
-            prepare::<i64, _>(&db, Query::lookup(Item::code, bound).select(Item::id)).await;
-        let count = prepare::<(), _>(&db, Counter::select(Counter::value)).await;
-        let mark = prepare::<(), _>(&db, Counter::update().set(Counter::value, 1)).await;
-        let rename = prepare::<(), _>(
+            prepare::<i64, _, _>(&db, Query::lookup(Item::code, bound).select(Item::id)).await;
+        let count = prepare::<(), _, _>(&db, Counter::select(Counter::value)).await;
+        let mark = prepare::<(), _, _>(&db, Counter::update().set(Counter::value, 1)).await;
+        let rename = prepare::<(), _, _>(
             &db,
             Item::update()
                 .filter(Item::code.eq(101))
@@ -300,13 +305,13 @@ fn secondary_index_sees_mutations_in_the_submitted_order() {
         let (_, db) = setup().await;
         let bound = ParamLayout::<i64>::new().slots();
         let lookup =
-            prepare::<i64, _>(&db, Query::lookup(Item::code, bound).select(Item::id)).await;
-        let rename = prepare::<(), _>(
+            prepare::<i64, _, _>(&db, Query::lookup(Item::code, bound).select(Item::id)).await;
+        let rename = prepare::<(), _, _>(
             &db,
             Item::update().filter(Item::id.eq(1)).set(Item::code, 103),
         )
         .await;
-        let delete = prepare::<(), _>(&db, Item::delete().filter(Item::id.eq(1))).await;
+        let delete = prepare::<(), _, _>(&db, Item::delete().filter(Item::id.eq(1))).await;
         let mut tx = db.begin().await.unwrap();
         let mut enc = tx.encoder();
         let before = enc.read(lookup.bind(101).unwrap()).unwrap();
@@ -331,7 +336,7 @@ fn index_lookup_returns_all_equal_rows_and_excludes_nulls() {
         let (_, db) = setup().await;
         let insert = prepare(&db, Label::insert().values(Label::layout().slots())).await;
         let slot = ParamLayout::<Option<i64>>::new().slots();
-        let find = prepare::<Option<i64>, _>(
+        let find = prepare::<Option<i64>, _, _>(
             &db,
             Query::lookup(Label::code, slot)
                 .select(Label::id)
@@ -353,7 +358,7 @@ fn foreign_key_validation_tracks_both_sides() {
     block_on(async {
         for delete_first in [false, true] {
             let (_, db) = setup().await;
-            let delete = prepare::<(), _>(&db, Item::delete().filter(Item::id.eq(1))).await;
+            let delete = prepare::<(), _, _>(&db, Item::delete().filter(Item::id.eq(1))).await;
             let note = prepare(&db, Note::insert().values(Note::layout().slots())).await;
             let mut deleting = db.begin().await.unwrap();
             let mut referencing = db.begin().await.unwrap();
@@ -374,10 +379,10 @@ fn foreign_key_validation_tracks_both_sides() {
             assert!(matches!(
                 failure,
                 Err(CommitError::NotCommitted(AbortCause::Execution(
-                    ExecutionError::ForeignKeyViolation("note_item")
+                    ExecutionError::ForeignKeyViolation("Note(item) -> Item(id)")
                 )))
             ));
-            let list = prepare::<(), _>(&db, Note::select(Note::item)).await;
+            let list = prepare::<(), _, _>(&db, Note::select(Note::item)).await;
             let mut check = db.begin().await.unwrap();
             let notes = read(&mut check, list.bind(()).unwrap()).await;
             if delete_first {
@@ -423,7 +428,7 @@ fn unique_constraints_are_revalidated_on_replay() {
         assert!(matches!(
             second.commit().await,
             Err(CommitError::NotCommitted(AbortCause::Execution(
-                ExecutionError::UniqueViolation("item_code")
+                ExecutionError::UniqueViolation("Item(code)")
             )))
         ));
         assert!(item_amount(&db, 4).await.is_empty());
@@ -457,7 +462,10 @@ fn immediately<F: Future>(future: F) -> F::Output {
     }
 }
 
-async fn lock_item(db: &Database<Shop>, id: i64) -> Prepared<Shop, (), Select<Item, i64>> {
+async fn lock_item(
+    db: &Database<Shop, impl db::AccessMode, db::TemporaryStorage>,
+    id: i64,
+) -> Prepared<Shop, (), impl db::ReadOperation<Row = i64, Access = db::ReadWrite>> {
     prepare(
         db,
         Item::select(Item::amount)
@@ -509,7 +517,7 @@ fn locking_selection_retries_failed_projection_and_filter_after_wait() {
             let zero = set_item(&db, 1, 0).await;
             let one = set_item(&db, 1, 1).await;
             let lock = lock_item(&db, 1).await;
-            let query = prepare::<(), _>(&db, query.for_update()).await;
+            let query = prepare::<(), _, _>(&db, query.for_update()).await;
             let mut initialize = db.begin().await.unwrap();
             write(&mut initialize, zero.bind(()).unwrap()).await;
             initialize.commit().await.unwrap();
@@ -541,7 +549,7 @@ fn a_waiting_mutation_retries_failed_evaluation_after_lock_release() {
         let zero = set_item(&db, 1, 0).await;
         let one = set_item(&db, 1, 1).await;
         let lock = lock_item(&db, 1).await;
-        let divide = prepare::<(), _>(
+        let divide = prepare::<(), _, _>(
             &db,
             Item::update()
                 .filter(Item::id.eq(1))
@@ -896,10 +904,10 @@ fn identity_reservations_survive_replay_and_follow_reservation_order() {
         let slots = ItemValues::layout().slots();
         let insert = prepare(
             &db,
-            Item::insert()
-                .generated_identity(Item::id)
-                .value(Item::code, slots.code)
-                .value(Item::amount, slots.amount),
+            Item::insert().generated_identity(ItemIdentityValues {
+                code: slots.code,
+                amount: slots.amount,
+            }),
         )
         .await;
         let seed = prepare(&db, Counter::insert().values(Counter::layout().slots())).await;
@@ -910,12 +918,12 @@ fn identity_reservations_survive_replay_and_follow_reservation_order() {
         )
         .await;
         initialize.commit().await.unwrap();
-        let by_code = prepare::<i64, _>(
+        let by_code = prepare::<i64, _, _>(
             &db,
             Item::select(Item::id).filter(Item::code.eq(ParamLayout::<i64>::new().slots())),
         )
         .await;
-        let store_generated = prepare::<i64, _>(
+        let store_generated = prepare::<i64, _, _>(
             &db,
             Counter::update().set(Counter::value, ParamLayout::<i64>::new().slots()),
         )
@@ -993,7 +1001,7 @@ fn identity_reservations_survive_replay_and_follow_reservation_order() {
         assert_eq!(
             aborted.submit(enc.finish()).await,
             Err(SubmitError::Aborted(ExecutionError::UniqueViolation(
-                "item_code"
+                "Item(code)"
             )))
         );
         assert!(item_amount(&db, 4).await.is_empty());
@@ -1015,40 +1023,6 @@ fn identity_reservations_survive_replay_and_follow_reservation_order() {
 }
 
 #[test]
-fn generated_identity_requires_a_single_primary_key_and_complete_mapping() {
-    block_on(async {
-        let (_, db) = setup().await;
-        let params = ItemValues::layout();
-        let slots = params.slots();
-        for (operation, error) in [
-            (
-                Item::insert()
-                    .generated_identity(Item::code)
-                    .value(Item::id, slots.code)
-                    .value(Item::amount, slots.amount),
-                PrepareError::InvalidIdentityColumn,
-            ),
-            (
-                Item::insert()
-                    .generated_identity(Item::id)
-                    .value(Item::code, slots.code),
-                PrepareError::InvalidIdentityMapping,
-            ),
-            (
-                Item::insert()
-                    .generated_identity(Item::id)
-                    .value(Item::code, slots.code)
-                    .value(Item::code, slots.amount),
-                PrepareError::InvalidIdentityMapping,
-            ),
-        ] {
-            let pipeline = Pipeline::<Shop>::new(PipelineDescriptor { operation, params });
-            assert!(matches!(db.prepare(&pipeline).await, Err(cause) if cause == error));
-        }
-    });
-}
-
-#[test]
 fn identity_reservation_waits_for_preceding_for_update() {
     block_on(async {
         let target = Target::temporary();
@@ -1062,7 +1036,7 @@ fn identity_reservation_waits_for_preceding_for_update() {
         .await;
         initialize.commit().await.unwrap();
 
-        let lock = prepare::<(), _>(
+        let lock = prepare::<(), _, _>(
             &db,
             Counter::select(Counter::value)
                 .filter(Counter::id.eq(1))
@@ -1072,10 +1046,10 @@ fn identity_reservation_waits_for_preceding_for_update() {
         let slots = ItemValues::layout().slots();
         let insert = prepare(
             &db,
-            Item::insert()
-                .generated_identity(Item::id)
-                .value(Item::code, slots.code)
-                .value(Item::amount, slots.amount),
+            Item::insert().generated_identity(ItemIdentityValues {
+                code: slots.code,
+                amount: slots.amount,
+            }),
         )
         .await;
         let mut holder = db.begin().await.unwrap();
@@ -1136,14 +1110,14 @@ fn conditional_identity_reservation_waits_for_locking_predicate() {
         .await;
         initialize.commit().await.unwrap();
 
-        let lock_and_check = prepare::<(), _>(
+        let lock_and_check = prepare::<(), _, _>(
             &db,
             Counter::select(Counter::value.eq(0))
                 .filter(Counter::id.eq(1))
                 .for_update(),
         )
         .await;
-        let update = prepare::<(), _>(
+        let update = prepare::<(), _, _>(
             &db,
             Counter::update()
                 .filter(Counter::id.eq(1))
@@ -1153,10 +1127,10 @@ fn conditional_identity_reservation_waits_for_locking_predicate() {
         let slots = ItemValues::layout().slots();
         let insert = prepare(
             &db,
-            Item::insert()
-                .generated_identity(Item::id)
-                .value(Item::code, slots.code)
-                .value(Item::amount, slots.amount),
+            Item::insert().generated_identity(ItemIdentityValues {
+                code: slots.code,
+                amount: slots.amount,
+            }),
         )
         .await;
 
@@ -1207,25 +1181,25 @@ fn conditional_identity_reservation_waits_for_locking_predicate() {
 fn derived_identity_reservation_waits_for_its_locking_source() {
     block_on(async {
         let (_, db) = setup().await;
-        let lock = prepare::<(), _>(
+        let lock = prepare::<(), _, _>(
             &db,
             Counter::select(Counter::value)
                 .filter(Counter::id.eq(1))
                 .for_update(),
         )
         .await;
-        let update = prepare::<(), _>(
+        let update = prepare::<(), _, _>(
             &db,
             Counter::update()
                 .filter(Counter::id.eq(1))
                 .set(Counter::value, 1),
         )
         .await;
-        let insert = prepare::<i64, _>(
+        let insert = prepare::<i64, _, _>(
             &db,
-            Note::insert()
-                .generated_identity(Note::id)
-                .value(Note::item, ParamLayout::<i64>::new().slots()),
+            Note::insert().generated_identity(NoteIdentityValues {
+                item: ParamLayout::<i64>::new().slots(),
+            }),
         )
         .await;
 
@@ -1251,7 +1225,8 @@ fn derived_identity_reservation_waits_for_its_locking_source() {
         assert_eq!(wake.poll(waiting.as_mut()), Poll::Ready(Ok(())));
         drop(waiting);
         assert_eq!(derived.commit().await.unwrap().output(derived_id), Ok(2));
-        let list = prepare::<(), _>(&db, Note::select(Note::item).order_by(Note::id.asc())).await;
+        let list =
+            prepare::<(), _, _>(&db, Note::select(Note::item).order_by(Note::id.asc())).await;
         let mut check = db.begin().await.unwrap();
         assert_eq!(read(&mut check, list.bind(()).unwrap()).await, [2, 1]);
     });

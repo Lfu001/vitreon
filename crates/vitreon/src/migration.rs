@@ -13,19 +13,20 @@ mod transform;
 
 pub(crate) use encoding::Encoding;
 pub(crate) use plan::MigrationStep;
-pub use plan::{MigrationPlan, MigrationRequest, MigrationStatus};
+pub use plan::{MigrationPlan, MigrationPlanDraft, MigrationRequest, MigrationStatus};
 use references::{ColumnSource, TableSource};
 pub use references::{HistoricalColumn, HistoricalTable};
 use transform::TransformSpec;
 pub use transform::{
-    Transform, TransformBuilder, TransformContext, TransformError, TransformInput, TransformLimits,
-    TransformOutput, TransformRows,
+    RegisteredTransformInput, RegisteredTransformOutput, Transform, TransformBuilder,
+    TransformContext, TransformError, TransformHandles, TransformInput, TransformLimits,
+    TransformOutput, TransformRows, TransformWrite,
 };
 
 use crate::{
-    Column, Expr, Predicate, ScalarValue, Schema, StoredTable, Table, Uuid,
+    Column, Expr, Predicate, ScalarValue, Schema, SchemaError, StoredTable, Table, Uuid,
     expression::CheckProgram,
-    persistent::{ConstraintDefinition, ConstraintKind, Layout},
+    persistent::{ConstraintDefinition, ConstraintKind, Layout, duplicate_logical_name},
     persistent_scalar::{self, ScalarType, Value},
     schema::logical_name,
 };
@@ -104,29 +105,42 @@ pub enum HistoryError {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LogicalTable {
+    #[serde(deserialize_with = "lock::unique_map")]
     pub(crate) columns: BTreeMap<String, ScalarType>,
     pub(crate) key: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LogicalSchema {
+    #[serde(deserialize_with = "lock::unique_map")]
     tables: BTreeMap<String, LogicalTable>,
     constraints: Vec<ConstraintDefinition>,
 }
 
 impl LogicalSchema {
-    fn from_layout(layout: &Layout) -> Self {
-        Self {
-            tables: layout
-                .tables
-                .iter()
-                .map(|table| (table.definition.name.clone(), table.definition.logical()))
-                .collect(),
-            constraints: layout.definition.constraints.clone(),
+    fn from_layout(layout: &Layout) -> Result<Self, SchemaError> {
+        let mut tables = BTreeMap::new();
+        for table in &layout.tables {
+            let name = logical_name(&table.definition.name);
+            if tables.contains_key(name) {
+                return Err(SchemaError::DuplicateTableName(name.to_owned()));
+            }
+            tables.insert(name.to_owned(), table.definition.logical()?);
         }
+        Ok(Self {
+            tables,
+            constraints: layout.definition.constraints.clone(),
+        })
     }
 
     fn valid_constraints(&self) -> bool {
+        if duplicate_logical_name(self.tables.keys().map(String::as_str)).is_some()
+            || self.tables.values().any(|table| {
+                duplicate_logical_name(table.columns.keys().map(String::as_str)).is_some()
+            })
+        {
+            return false;
+        }
         let primary = self
             .tables
             .iter()
@@ -140,12 +154,18 @@ impl LogicalSchema {
             })
             .map(|constraint| (constraint.table.as_str(), sorted_key(&constraint.columns)));
         let keys: HashSet<_> = primary.chain(unique).collect();
-        let mut names = HashSet::new();
+        if !self
+            .constraints
+            .windows(2)
+            .all(|pair| pair[0].compare(&pair[1]).is_lt())
+        {
+            return false;
+        }
         self.constraints.iter().all(|constraint| {
             let Some(local) = self.tables.get(&constraint.table) else {
                 return false;
             };
-            if !names.insert(&constraint.name) || !local.contains_key_columns(&constraint.columns) {
+            if !local.contains_key_columns(&constraint.columns) {
                 return false;
             }
             match &constraint.kind {
@@ -155,6 +175,7 @@ impl LogicalSchema {
                     };
                     !columns.is_empty()
                         && constraint.columns.len() == columns.len()
+                        && constraint.columns.is_sorted()
                         && target.contains_key_columns(columns)
                         && keys.contains(&(table.as_str(), sorted_key(columns)))
                         && constraint
@@ -168,6 +189,7 @@ impl LogicalSchema {
                     program,
                 } => program.as_ref().is_some_and(|program| {
                     program.fingerprint() == Some(*fingerprint)
+                        && !program.uses_parameters()
                         && program
                             .column_types()
                             .all(|(column, ty)| local.columns.get(column) == Some(&ty))
@@ -191,6 +213,59 @@ impl LogicalTable {
     }
 }
 
+fn unique_key(
+    table: impl Into<String>,
+    columns: impl IntoIterator<Item = impl Into<String>>,
+) -> ConstraintDefinition {
+    let mut columns: Vec<_> = columns.into_iter().map(Into::into).collect();
+    columns.sort_unstable();
+    ConstraintDefinition {
+        table: table.into(),
+        columns,
+        kind: ConstraintKind::Unique,
+    }
+}
+
+fn foreign_key(
+    table: impl Into<String>,
+    columns: impl IntoIterator<Item = impl Into<String>>,
+    target: impl Into<String>,
+    target_columns: impl IntoIterator<Item = impl Into<String>>,
+) -> ConstraintDefinition {
+    let mut definition = ConstraintDefinition {
+        table: table.into(),
+        columns: columns.into_iter().map(Into::into).collect(),
+        kind: ConstraintKind::Foreign {
+            table: target.into(),
+            columns: target_columns.into_iter().map(Into::into).collect(),
+        },
+    };
+    definition.canonicalize_foreign_pairs();
+    definition
+}
+
+fn check_rule(
+    table: impl Into<String>,
+    condition: Expr<HistoricalRow, impl Predicate>,
+) -> Option<ConstraintDefinition> {
+    let program = CheckProgram::new(&condition.fingerprints?.logical);
+    if program.uses_parameters() {
+        return None;
+    }
+    Some(ConstraintDefinition {
+        table: table.into(),
+        columns: program
+            .columns()
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+        kind: ConstraintKind::Check {
+            fingerprint: program.fingerprint()?,
+            program: Some(program),
+        },
+    })
+}
+
 fn sorted_key(columns: &[String]) -> Vec<&str> {
     let mut names: Vec<_> = columns.iter().map(String::as_str).collect();
     names.sort_unstable();
@@ -200,6 +275,7 @@ fn sorted_key(columns: &[String]) -> Vec<&str> {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct HistoryTable {
     pub(crate) id: ObjectId,
+    #[serde(deserialize_with = "lock::unique_map")]
     pub(crate) columns: BTreeMap<String, ObjectId>,
 }
 
@@ -266,8 +342,8 @@ impl SchemaHistory {
         if lineage[6] >> 4 != 4 || lineage[8] >> 6 != 2 {
             return Err(HistoryError::InvalidLineage);
         }
-        let layout = Layout::unbound::<S>(&S::__constraints(), true)?;
-        let logical = LogicalSchema::from_layout(&layout);
+        let layout = Layout::unbound::<S>(&crate::membership::constraints::<S>(), true)?;
+        let logical = LogicalSchema::from_layout(&layout)?;
         let mut record = Encoding::new(b"vitreon.schema.root.v1");
         record.raw(&lineage);
         record.u64(version);
@@ -311,7 +387,7 @@ impl SchemaHistory {
 
     /// Verify the fully derived history tip against the current Rust schema.
     pub fn verify_schema<S: Schema>(&self) -> Result<(), HistoryError> {
-        let layout = Layout::unbound::<S>(&S::__constraints(), true)?;
+        let layout = Layout::unbound::<S>(&crate::membership::constraints::<S>(), true)?;
         if self.matches(&layout) {
             Ok(())
         } else {
@@ -320,7 +396,7 @@ impl SchemaHistory {
     }
 
     pub(crate) fn matches(&self, layout: &Layout) -> bool {
-        self.logical == LogicalSchema::from_layout(layout)
+        LogicalSchema::from_layout(layout).is_ok_and(|logical| self.logical == logical)
     }
 
     pub(crate) fn storage_definition(&self) -> crate::persistent::SchemaDefinition {
@@ -556,7 +632,7 @@ enum Change {
     AddHistoricalColumn(HistoricalTable, String, ScalarType, Value),
     AddColumnTo(String, String, ScalarType, Value),
     AddConstraint(Option<ConstraintDefinition>),
-    DropConstraint(String),
+    DropConstraint(Option<ConstraintDefinition>),
 }
 
 /// An ordered series of explicit operations after a verified history point.
@@ -646,12 +722,10 @@ impl Migration {
     /// The row definition belongs to the recorded operation and can be used
     /// when deriving an intermediate version without a full Rust schema.
     pub fn create_table<T: Table>(mut self, name: &'static str) -> Self {
-        let definition = T::__validate_columns()
-            .ok()
-            .and_then(|()| StoredTable::__new::<T>(name));
+        let definition = StoredTable::__new::<T>(name);
         self.changes.push(Change::CreateTable(
             name.to_owned(),
-            definition.map(|table| table.definition.logical()),
+            definition.and_then(|table| table.definition.logical().ok()),
         ));
         self
     }
@@ -683,7 +757,7 @@ impl Migration {
     pub fn add_column<T: Table, V: ScalarValue>(mut self, column: Column<T, V>, fill: V) -> Self {
         self.changes.push(Change::AddColumn(
             TypeId::of::<T>(),
-            logical_name(column.name),
+            logical_name(column.name()),
             persistent_scalar::scalar_type::<V>(),
             persistent_scalar::encode(&fill),
         ));
@@ -727,37 +801,31 @@ impl Migration {
 
     /// Declare a new UNIQUE key on the named columns of a historical table.
     pub fn add_unique(
-        self,
-        name: impl Into<String>,
+        mut self,
         table: impl Into<String>,
         columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        self.add_constraint(ConstraintDefinition {
-            name: name.into(),
-            table: table.into(),
-            columns: columns.into_iter().map(Into::into).collect(),
-            kind: ConstraintKind::Unique,
-        })
+        self.changes
+            .push(Change::AddConstraint(Some(unique_key(table, columns))));
+        self
     }
 
-    /// Declare a foreign key with ordered local and target columns.
+    /// Declare a foreign key with the local and target columns paired by position.
+    /// Reordering the pairs together denotes the same foreign key.
     pub fn add_foreign_key(
-        self,
-        name: impl Into<String>,
+        mut self,
         table: impl Into<String>,
         columns: impl IntoIterator<Item = impl Into<String>>,
         target: impl Into<String>,
         target_columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        self.add_constraint(ConstraintDefinition {
-            name: name.into(),
-            table: table.into(),
-            columns: columns.into_iter().map(Into::into).collect(),
-            kind: ConstraintKind::Foreign {
-                table: target.into(),
-                columns: target_columns.into_iter().map(Into::into).collect(),
-            },
-        })
+        self.changes.push(Change::AddConstraint(Some(foreign_key(
+            table,
+            columns,
+            target,
+            target_columns,
+        ))));
+        self
     }
 
     /// Type a column reference in a CHECK declaration recorded in a migration.
@@ -771,47 +839,61 @@ impl Migration {
     /// Declare a new CHECK using typed historical column expressions.
     pub fn add_check(
         mut self,
-        name: impl Into<String>,
         table: impl Into<String>,
         condition: Expr<HistoricalRow, impl Predicate>,
     ) -> Self {
-        let constraint = condition.fingerprints.and_then(|ids| {
-            let program = CheckProgram::new(&ids.logical);
-            Some(ConstraintDefinition {
-                name: name.into(),
-                table: table.into(),
-                columns: program
-                    .columns()
-                    .into_iter()
-                    .map(ToOwned::to_owned)
-                    .collect(),
-                kind: ConstraintKind::Check {
-                    fingerprint: program.fingerprint()?,
-                    program: Some(program),
-                },
-            })
-        });
-        self.changes.push(Change::AddConstraint(constraint));
+        self.changes
+            .push(Change::AddConstraint(check_rule(table, condition)));
         self
     }
 
-    fn add_constraint(mut self, definition: ConstraintDefinition) -> Self {
-        self.changes.push(Change::AddConstraint(Some(definition)));
+    /// Drop the UNIQUE key covering the named columns of a historical table.
+    pub fn drop_unique(
+        mut self,
+        table: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.changes
+            .push(Change::DropConstraint(Some(unique_key(table, columns))));
         self
     }
 
-    /// Drop a named UNIQUE, foreign-key, or CHECK declaration.
-    ///
-    /// Use this when a migration removes the declaration along with a column.
-    pub fn drop_constraint(mut self, name: impl Into<String>) -> Self {
-        self.changes.push(Change::DropConstraint(name.into()));
+    /// Drop a foreign key identified by its local and target column pairs.
+    /// The pairs may be supplied in any order.
+    pub fn drop_foreign_key(
+        mut self,
+        table: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+        target: impl Into<String>,
+        target_columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.changes.push(Change::DropConstraint(Some(foreign_key(
+            table,
+            columns,
+            target,
+            target_columns,
+        ))));
+        self
+    }
+
+    /// Drop a CHECK identified by its predicate over a historical table.
+    pub fn drop_check(
+        mut self,
+        table: impl Into<String>,
+        condition: Expr<HistoricalRow, impl Predicate>,
+    ) -> Self {
+        self.changes
+            .push(Change::DropConstraint(check_rule(table, condition)));
         self
     }
 
     /// Verify that the ordered changes result in the entire declared schema `S`.
     pub fn finish<S: Schema>(self) -> Result<SchemaHistory, HistoryError> {
-        let layout = Layout::unbound::<S>(&S::__constraints(), true)?;
-        self.build(Some(LogicalSchema::from_layout(&layout)), bindings(&layout))
+        let layout = Layout::unbound::<S>(&crate::membership::constraints::<S>(), true)?;
+        self.build(
+            Some(LogicalSchema::from_layout(&layout)?),
+            bindings(&layout),
+        )
     }
 
     /// Derive a historical version entirely from the recorded changes.
@@ -1084,6 +1166,7 @@ impl<'a> Working<'a> {
                         table.clone_from(&name);
                     }
                 }
+                self.constraints.sort_by(ConstraintDefinition::compare);
                 self.tables.insert(name, table);
             }
             Change::DropTable(ty) => {
@@ -1159,7 +1242,7 @@ impl<'a> Working<'a> {
                 let constraint = constraint?;
                 let position = self
                     .constraints
-                    .binary_search_by(|existing| existing.name.cmp(&constraint.name))
+                    .binary_search_by(|existing| existing.compare(&constraint))
                     .err()?;
                 let table = self.tables.get(&constraint.table)?;
                 if !constraint
@@ -1184,14 +1267,15 @@ impl<'a> Working<'a> {
                 record.constraints(std::slice::from_ref(&constraint));
                 self.constraints.insert(position, constraint);
             }
-            Change::DropConstraint(name) => {
+            Change::DropConstraint(constraint) => {
+                let constraint = constraint?;
                 let position = self
                     .constraints
-                    .iter()
-                    .position(|constraint| constraint.name == name)?;
+                    .binary_search_by(|existing| existing.compare(&constraint))
+                    .ok()?;
                 self.constraints.remove(position);
                 record.tag(7);
-                record.string(&name);
+                record.constraints(std::slice::from_ref(&constraint));
             }
         }
         Some(())
@@ -1216,6 +1300,8 @@ impl<'a> Working<'a> {
                     let program = program.as_mut()?;
                     program.rename_column(old, new);
                     *fingerprint = program.fingerprint()?;
+                }
+                if !matches!(constraint.kind, ConstraintKind::Foreign { .. }) {
                     constraint.columns.sort_unstable();
                 }
             }
@@ -1227,7 +1313,9 @@ impl<'a> Working<'a> {
             {
                 rename(columns);
             }
+            constraint.canonicalize_foreign_pairs();
         }
+        self.constraints.sort_by(ConstraintDefinition::compare);
         Some(())
     }
 

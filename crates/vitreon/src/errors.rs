@@ -29,27 +29,25 @@ pub enum SchemaError {
     #[error("the schema lacks a persistent table layout")]
     MissingPersistentLayout,
     /// Two schema fields use the same table type.
-    #[error("a persistent schema repeats a table type")]
-    DuplicatePersistentTable,
+    #[error("the schema repeats a table type")]
+    DuplicateTable,
+    /// Two tables have the same logical name.
+    #[error("duplicate table name {0}")]
+    DuplicateTableName(String),
+    /// Two columns within a table have the same logical name.
+    #[error("duplicate column name {column} in table {table}")]
+    DuplicateColumnName { table: String, column: String },
     /// A CHECK expression has no persistent definition.
     #[error("check constraint {0} has no persistent definition")]
     UnsupportedPersistentCheck(&'static str),
-    /// A column uses an invalid decimal definition.
-    #[error("{table}.{column} has an invalid scalar type")]
-    InvalidColumnType {
-        /// The row type containing the column.
-        table: &'static str,
-        /// The name of the invalid column.
-        column: &'static str,
-    },
-    /// Two constraints share the same name.
-    #[error("duplicate constraint name {0}")]
-    DuplicateConstraint(&'static str),
     /// A constraint uses a table outside the schema.
     #[error("constraint {0} references a table outside the schema")]
     ConstraintTableMissing(&'static str),
-    /// A key declaration lists the same column twice.
-    #[error("constraint {0} repeats a key column")]
+    /// Two constraints have the same normalized definition.
+    #[error("duplicate constraint {0}")]
+    DuplicateConstraint(&'static str),
+    /// A key is empty or lists the same column twice.
+    #[error("constraint {0} needs distinct key columns")]
     RepeatedKeyColumn(&'static str),
     /// A foreign key references columns with no primary or unique declaration.
     #[error("foreign key {0} does not reference a primary or unique key")]
@@ -330,9 +328,6 @@ pub enum PrepareError {
     /// The persistent store is unavailable.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// A parameter uses an invalid decimal definition.
-    #[error("parameter {0} has an invalid scalar type")]
-    InvalidParameterType(&'static str),
     /// The operation's table is absent from the database schema.
     #[error("the table is not in the database schema")]
     TableNotInSchema,
@@ -342,18 +337,6 @@ pub enum PrepareError {
     /// An update has no column assignments.
     #[error("an update requires at least one column assignment")]
     MissingAssignments,
-    /// A generated identity column must be the only primary key column.
-    #[error("a generated identity requires a single i64 primary key column")]
-    InvalidIdentityColumn,
-    /// An identity insert must map every non-identity column exactly once.
-    #[error("map every non-identity column exactly once")]
-    InvalidIdentityMapping,
-    /// An identity insert cannot replace an existing row.
-    #[error("a generated identity is only supported for inserts")]
-    IdentityUpsert,
-    /// An upsert requires a declared primary key.
-    #[error("an upsert requires a primary key")]
-    MissingPrimaryKey,
 }
 
 /// Failure to bind parameters to a prepared operation.
@@ -398,7 +381,7 @@ pub enum BeginError {
 }
 
 /// Failure to add a command to an encoder.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum RecordError {
     /// The operation was prepared on a different database.
     #[error("the operation belongs to a different database")]
@@ -456,9 +439,6 @@ pub enum ExecutionError {
     /// A decimal result falls outside its declared precision.
     #[error("decimal overflow")]
     DecimalOverflow,
-    /// The precision or scale of a decimal falls outside supported limits.
-    #[error("invalid decimal precision or scale")]
-    InvalidDecimalType,
     /// A floating-point value or result is NaN or infinite.
     #[error("non-finite floating-point value")]
     NonFiniteFloat,

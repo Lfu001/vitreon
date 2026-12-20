@@ -2,8 +2,8 @@ use std::{num::NonZeroUsize, sync::OnceLock, time::Duration};
 
 use db::{
     Admin, Batch, BeginError, Database, ExecutionError, Migration, MigrationError, MigrationPlan,
-    MigrationStatus, Operation, ParamLayout, Params, Pipeline, PipelineDescriptor, Prepared,
-    Schema, SchemaHistory, StreamOptions, SubmitError, Table, Target, Transaction, Uuid,
+    MigrationStatus, ParamLayout, Params, Pipeline, PipelineDescriptor, Prepared, Schema,
+    SchemaHistory, StreamOptions, SubmitError, Table, Target, Transaction, Uuid,
 };
 use futures::{FutureExt, executor::block_on};
 
@@ -80,7 +80,7 @@ fn history_v2() -> &'static SchemaHistory {
     })
 }
 
-async fn prepare<S: Schema, P: Params, O: Operation>(
+async fn prepare<S: Schema, P: Params, O: db::OperationFor<S, P, I>, I>(
     db: &Database<S>,
     operation: O,
 ) -> Prepared<S, P, O> {
@@ -246,11 +246,19 @@ struct Scaled {
     notes: NoteV2,
 }
 
+#[derive(Table)]
+struct CheckedStock {
+    #[vitreon(primary_key)]
+    id: i64,
+    #[vitreon(check(le(100)))]
+    on_hand: i64,
+}
+
 #[derive(Schema)]
-#[vitreon(history = checked_history, constraints = checked_constraints)]
+#[vitreon(history = checked_history)]
 #[allow(dead_code)]
 struct Checked {
-    stock: StockV2,
+    stock: CheckedStock,
     notes: NoteV2,
 }
 
@@ -269,18 +277,10 @@ fn checked_history() -> &'static SchemaHistory {
     static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
     HISTORY.get_or_init(|| {
         Migration::after(transform_history().clone(), 3)
-            .add_check(
-                "capacity",
-                "stock",
-                Migration::check_column::<i64>("on_hand").le(100),
-            )
+            .add_check("stock", Migration::check_column::<i64>("on_hand").le(100))
             .finish::<Checked>()
             .unwrap()
     })
-}
-
-fn checked_constraints() -> db::Constraints {
-    db::Constraints::new().check("capacity", StockV2::on_hand.le(100))
 }
 
 #[derive(Params)]
@@ -320,31 +320,52 @@ fn scale(
     let params = ParamLayout::<StockUpdate>::new();
     let update = Pipeline::new(PipelineDescriptor {
         operation: StockV2::update()
-            .filter(StockV2::id.eq(params.slots().id))
-            .set(StockV2::on_hand, params.slots().on_hand),
+            .set(StockV2::on_hand, params.slots().on_hand)
+            .filter_key(db::PointKey::<StockV2>::primary((params.slots().id, ()))),
         params,
     });
     let output = declaration.output(&update).unwrap();
-    declaration.finish(move |context| {
-        let mut counts = context.rows(&count)?;
-        let expected = counts.try_next()?.expect("one ungrouped aggregate");
-        assert_eq!(counts.try_next()?, None);
+    declaration
+        .finish(
+            (count, input, output),
+            move |context, (count, input, output)| {
+                let mut counts = context.rows(count)?;
+                let expected = counts.try_next()?.expect("one ungrouped aggregate");
+                assert_eq!(counts.try_next()?, None);
 
-        let mut rows = context.rows(&input)?;
-        let mut seen = 0;
-        while let Some((id, on_hand)) = rows.try_next()? {
-            context.write(
-                &output,
-                StockUpdate {
-                    id,
-                    on_hand: on_hand * 2,
-                },
-            )?;
-            seen += 1;
-        }
-        assert_eq!(seen, expected);
-        after_writes()
-    })
+                let mut rows = context.rows(input)?;
+                let mut seen = 0;
+                while let Some((id, on_hand)) = rows.try_next()? {
+                    context.write(
+                        &output,
+                        StockUpdate {
+                            id,
+                            on_hand: on_hand * 2,
+                        },
+                    )?;
+                    seen += 1;
+                }
+                assert_eq!(seen, expected);
+                after_writes()
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn transform_finish_rejects_declarations_from_a_different_builder() {
+    let limits = db::TransformLimits::new(10, 10);
+    let mut first = db::TransformBuilder::<Scaled>::new("first", 1, limits).unwrap();
+    let second = db::TransformBuilder::<Scaled>::new("second", 1, limits).unwrap();
+    let query = Pipeline::new(PipelineDescriptor {
+        operation: StockV2::select(StockV2::on_hand),
+        params: ParamLayout::<()>::new(),
+    });
+    let input = first.input(&query, ()).unwrap();
+    assert!(matches!(
+        second.finish(input, |_, _| Ok(())),
+        Err(db::TransformError::WrongRegistration)
+    ));
 }
 
 async fn seed_stock(db: &Database<V1>, quantity: i64) {
@@ -633,7 +654,7 @@ fn blocked_transform_allows_unrelated_commits_and_publishes_all_versions_togethe
         let by_value = ParamLayout::<i64>::new();
         let lookup = prepare(
             &db,
-            db::Query::lookup(StockV2::on_hand, by_value.slots()).select(StockV2::id),
+            db::Query::lookup(CheckedStock::on_hand, by_value.slots()).select(CheckedStock::id),
         )
         .await;
         let notes = prepare(&db, NoteV2::select(NoteV2::text)).await;
@@ -696,7 +717,7 @@ fn panic_after_transform_writes_rolls_back_and_allows_the_same_request_to_retry(
         );
         drop((admin, db));
         let current = Database::<Checked>::open(&target).await.unwrap();
-        let stock = prepare(&current, StockV2::select(StockV2::on_hand)).await;
+        let stock = prepare(&current, CheckedStock::select(CheckedStock::on_hand)).await;
         let mut inspect = current.begin().await.unwrap();
         assert_eq!(read(&mut inspect, &stock, ()).await, [40]);
     });
@@ -727,7 +748,7 @@ fn later_constraint_failure_discards_prior_transforms_and_keeps_source_usable() 
         assert!(matches!(
             admin.migrate(&plan, &token).await,
             Err(MigrationError::Data(ExecutionError::CheckViolation(
-                "capacity"
+                "CheckedStock(on_hand) le(100)"
             )))
         ));
         assert_eq!(
@@ -933,6 +954,14 @@ fn new_foreign_key_invalidates_writes_from_old_handles_on_both_ends() {
         parent: i64,
     }
 
+    #[derive(Table)]
+    struct ConstrainedChild {
+        #[vitreon(primary_key)]
+        id: i64,
+        #[vitreon(references(Parent::id))]
+        parent: i64,
+    }
+
     #[derive(Schema)]
     #[vitreon(history = before)]
     #[allow(dead_code)]
@@ -942,11 +971,11 @@ fn new_foreign_key_invalidates_writes_from_old_handles_on_both_ends() {
     }
 
     #[derive(Schema)]
-    #[vitreon(history = after, constraints = constraints)]
+    #[vitreon(history = after)]
     #[allow(dead_code)]
     struct After {
         parents: Parent,
-        children: Child,
+        children: ConstrainedChild,
     }
 
     fn before() -> &'static SchemaHistory {
@@ -964,14 +993,10 @@ fn new_foreign_key_invalidates_writes_from_old_handles_on_both_ends() {
         static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
         HISTORY.get_or_init(|| {
             Migration::after(before().clone(), 2)
-                .add_foreign_key("child_parent", "children", ["parent"], "parents", ["id"])
+                .add_foreign_key("children", ["parent"], "parents", ["id"])
                 .finish::<After>()
                 .unwrap()
         })
-    }
-
-    fn constraints() -> db::Constraints {
-        db::Constraints::new().foreign_key("child_parent", Child::parent, Parent::id)
     }
 
     block_on(async {
@@ -1031,7 +1056,7 @@ fn new_foreign_key_invalidates_writes_from_old_handles_on_both_ends() {
         assert!(matches!(
             tx.submit(encoder.finish()).await,
             Err(SubmitError::Aborted(ExecutionError::ForeignKeyViolation(
-                "child_parent"
+                "ConstrainedChild(parent) -> Parent(id)"
             )))
         ));
     });
@@ -1104,9 +1129,9 @@ fn image_encoding_rebases_unrelated_commits_and_reservations_without_repeating_c
         assert_eq!(attempts.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
         let generate = prepare(
             &db,
-            NoteV1::insert()
-                .generated_identity(NoteV1::id)
-                .value(NoteV1::text, ParamLayout::<String>::new().slots()),
+            NoteV1::insert().generated_identity(NoteV1IdentityValues {
+                text: ParamLayout::<String>::new().slots(),
+            }),
         )
         .await;
         let mut reservation = db.begin().await.unwrap();
@@ -1132,9 +1157,9 @@ fn image_encoding_rebases_unrelated_commits_and_reservations_without_repeating_c
 
         let generate = prepare(
             &db,
-            NoteV2::insert()
-                .generated_identity(NoteV2::id)
-                .value(NoteV2::text, ParamLayout::<String>::new().slots()),
+            NoteV2::insert().generated_identity(NoteV2IdentityValues {
+                text: ParamLayout::<String>::new().slots(),
+            }),
         )
         .await;
         let mut tx = db.begin().await.unwrap();

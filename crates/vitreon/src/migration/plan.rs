@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, iter, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +15,29 @@ use crate::{
 #[derive(Clone)]
 pub struct MigrationPlan {
     pub(crate) source: Arc<SchemaHistory>,
-    pub(crate) steps: Vec<MigrationStep>,
+    previous: Vec<MigrationStep>,
+    destination: MigrationStep,
     pub(crate) wait: Duration,
     #[cfg(feature = "fault-injection")]
     pub(crate) observe_encoding: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The starting point for a migration plan.
+///
+/// Add a verified successor before requesting migration.
+///
+/// ```compile_fail,E0308
+/// use vitreon::{Admin, MigrationPlan, SchemaHistory};
+///
+/// async fn request(admin: &Admin, source: &SchemaHistory) {
+///     let draft = MigrationPlan::from(source);
+///     admin.request(&draft).await.unwrap();
+/// }
+/// ```
+#[derive(Clone)]
+pub struct MigrationPlanDraft {
+    source: Arc<SchemaHistory>,
+    wait: Duration,
 }
 
 #[derive(Clone)]
@@ -32,41 +51,14 @@ impl MigrationStep {
     pub(crate) fn history(&self) -> &SchemaHistory {
         self.layout.history.expect("migration step is versioned")
     }
-}
 
-impl MigrationPlan {
-    /// Start a plan from a previously adopted schema history.
-    pub fn from(source: &SchemaHistory) -> Self {
-        Self {
-            source: Arc::new(source.clone()),
-            steps: Vec::new(),
-            wait: Duration::from_secs(30),
-            #[cfg(feature = "fault-injection")]
-            observe_encoding: None,
-        }
-    }
-
-    /// Add the next version, which must extend the previous point directly.
-    pub fn then<S: Schema>(self) -> Result<Self, MigrationError> {
-        self.then_with::<S>(&[])
-    }
-
-    /// Add the next version with its exact callback registrations.
-    ///
-    /// Missing, duplicate and incompatible registrations fail before the
-    /// request can start. Runtime registrations may be supplied in any order.
-    /// Callbacks run in the order fixed by the history.
-    pub fn then_with<S: Schema>(
-        mut self,
+    fn next<S: Schema>(
+        previous: &SchemaHistory,
         bindings: &[Transform<S>],
     ) -> Result<Self, MigrationError> {
-        let constraints = Arc::new(S::__constraints());
+        let constraints = Arc::new(crate::membership::constraints::<S>());
         let layout = Layout::new::<S>(&constraints)?;
         let history = layout.history.ok_or(MigrationError::HistoryMismatch)?;
-        let previous = self
-            .steps
-            .last()
-            .map_or(self.source.as_ref(), MigrationStep::history);
         if !history.is_extension_of(previous) {
             return Err(MigrationError::HistoryMismatch);
         }
@@ -87,25 +79,84 @@ impl MigrationPlan {
             let Some(binding) = candidates.next() else {
                 return Err(MigrationError::TransformRegistration);
             };
-            if candidates.next().is_some()
-                || self
-                    .steps
-                    .iter()
-                    .flat_map(|step| &step.transforms)
-                    .any(|previous| {
-                        previous.spec.name == contract.name
-                            && previous.spec.version == contract.version
-                    })
-            {
+            if candidates.next().is_some() {
                 return Err(MigrationError::TransformRegistration);
             }
             transforms.push(binding.registration.clone());
         }
-        self.steps.push(MigrationStep {
+        Ok(Self {
             layout: Arc::new(layout),
             constraints,
             transforms,
-        });
+        })
+    }
+}
+
+impl MigrationPlanDraft {
+    /// Add the first version, which must extend the starting point directly.
+    pub fn then<S: Schema>(self) -> Result<MigrationPlan, MigrationError> {
+        self.then_with::<S>(&[])
+    }
+
+    /// Add the first version with its exact callback registrations.
+    pub fn then_with<S: Schema>(
+        self,
+        bindings: &[Transform<S>],
+    ) -> Result<MigrationPlan, MigrationError> {
+        let destination = MigrationStep::next::<S>(&self.source, bindings)?;
+        Ok(MigrationPlan {
+            source: self.source,
+            previous: Vec::new(),
+            destination,
+            wait: self.wait,
+            #[cfg(feature = "fault-injection")]
+            observe_encoding: None,
+        })
+    }
+
+    /// Set the admission wait limit for the plan.
+    pub fn wait_timeout(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+}
+
+impl MigrationPlan {
+    /// Start a plan from a previously adopted schema history.
+    pub fn from(source: &SchemaHistory) -> MigrationPlanDraft {
+        MigrationPlanDraft {
+            source: Arc::new(source.clone()),
+            wait: Duration::from_secs(30),
+        }
+    }
+
+    /// Add the next version, which must extend the previous point directly.
+    pub fn then<S: Schema>(self) -> Result<Self, MigrationError> {
+        self.then_with::<S>(&[])
+    }
+
+    /// Add the next version with its exact callback registrations.
+    ///
+    /// Missing, duplicate and incompatible registrations fail before the
+    /// request can start. Runtime registrations may be supplied in any order.
+    /// Callbacks run in the order fixed by the history.
+    pub fn then_with<S: Schema>(
+        mut self,
+        bindings: &[Transform<S>],
+    ) -> Result<Self, MigrationError> {
+        let destination = MigrationStep::next::<S>(self.destination.history(), bindings)?;
+        if destination.transforms.iter().any(|next| {
+            self.steps()
+                .flat_map(|step| &step.transforms)
+                .any(|previous| {
+                    previous.spec.name == next.spec.name
+                        && previous.spec.version == next.spec.version
+                })
+        }) {
+            return Err(MigrationError::TransformRegistration);
+        }
+        let previous = std::mem::replace(&mut self.destination, destination);
+        self.previous.push(previous);
         Ok(self)
     }
 
@@ -118,15 +169,19 @@ impl MigrationPlan {
         self
     }
 
-    pub(crate) fn destination(&self) -> Result<&MigrationStep, MigrationError> {
-        self.steps.last().ok_or(MigrationError::HistoryMismatch)
+    pub(crate) fn destination(&self) -> &MigrationStep {
+        &self.destination
+    }
+
+    pub(crate) fn steps(&self) -> impl Iterator<Item = &MigrationStep> {
+        self.previous.iter().chain(iter::once(&self.destination))
     }
 
     pub(crate) fn table_sets(&self) -> (HashSet<ObjectId>, HashSet<ObjectId>) {
         let mut changed = HashSet::new();
         let mut affected = HashSet::new();
         let mut previous = self.source.as_ref();
-        for step in &self.steps {
+        for step in self.steps() {
             let history = step.history();
             history.changes_from(previous, &mut changed);
             for transform in &step.transforms {
@@ -151,7 +206,7 @@ impl MigrationPlan {
         loop {
             let before = affected.len();
             self.source.include_constraint_dependencies(&mut affected);
-            for step in &self.steps {
+            for step in self.steps() {
                 step.history()
                     .include_constraint_dependencies(&mut affected);
             }
@@ -180,7 +235,7 @@ impl MigrationRequest {
         Ok(Self {
             database,
             source: plan.source.point(),
-            destination: plan.destination()?.history().point(),
+            destination: plan.destination().history().point(),
             nonce: random_id()?,
         })
     }
@@ -217,7 +272,7 @@ impl MigrationRequest {
 
     pub(crate) fn verify(self, plan: &MigrationPlan) -> Result<(), MigrationError> {
         if self.source == plan.source.point()
-            && self.destination == plan.destination()?.history().point()
+            && self.destination == plan.destination().history().point()
         {
             Ok(())
         } else {

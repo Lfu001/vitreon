@@ -12,12 +12,12 @@ use std::{
 };
 
 use crate::{
-    Constraints, Database, ExecutionError, MigrationError, MigrationPlan, MigrationRequest,
-    MigrationStatus, ObjectId, OpenError, Schema, SchemaHistory, StoredTable, Target,
+    AccessMode, Constraints, Database, ExecutionError, MigrationError, MigrationPlan,
+    MigrationRequest, MigrationStatus, ObjectId, OpenError, ReadWrite, Schema, SchemaHistory,
+    StoredTable, Target,
     concurrency::{Lease, Owner, WaitResult},
     migration::MigrationStep,
     persistent::{Layout, MigrationSnapshot, Persistent},
-    target::Location,
 };
 
 use super::{Data, State, Store};
@@ -221,17 +221,17 @@ impl Store {
 ///    new pipelines. Older handles can fail to begin or prepare after a
 ///    schema change.
 #[derive(Clone)]
-pub struct Admin {
+pub struct Admin<A = ReadWrite> {
     pub(super) store: Arc<Store>,
-    read_only: bool,
+    access: crate::schema::Invariant<A>,
 }
 
-impl<S: Schema> Database<S> {
+impl<S: Schema, A: AccessMode> Database<S, A> {
     /// Use the database's existing owner to administer schema migrations.
-    pub fn admin(&self) -> Admin {
+    pub fn admin(&self) -> Admin<A> {
         Admin {
             store: self.store.clone(),
-            read_only: self.read_only,
+            access: std::marker::PhantomData,
         }
     }
 }
@@ -249,9 +249,6 @@ impl Admin {
         target: &Target,
         expected: Option<&SchemaHistory>,
     ) -> Result<Self, MigrationError> {
-        if matches!(target.0, Location::Temporary(_)) {
-            return Err(MigrationError::Temporary);
-        }
         let path = target.0.persistent_path(false).map_err(OpenError::from)?;
         let persistent = Persistent::open_admin(&path, expected)?;
         let store = Arc::new(Store::with_layout(
@@ -263,13 +260,15 @@ impl Admin {
         ));
         Ok(Self {
             store,
-            read_only: false,
+            access: std::marker::PhantomData,
         })
     }
+}
 
+impl<A: AccessMode> Admin<A> {
     /// Bind a typed handle after verifying the entire currently published schema.
-    pub async fn typed<S: Schema>(&self) -> Result<Database<S>, OpenError> {
-        let mut view = Data::new(S::__constraints());
+    pub async fn typed<S: Schema>(&self) -> Result<Database<S, A>, OpenError> {
+        let mut view = Data::new(crate::membership::constraints::<S>());
         let layout = Arc::new(Layout::new::<S>(&view.constraints)?);
         let view = self.store.with_stop_notification(|state| {
             let persistent = state.persistent.as_mut().ok_or(OpenError::SchemaMismatch)?;
@@ -294,12 +293,25 @@ impl Admin {
         })?;
         Ok(Database {
             store: self.store.clone(),
-            read_only: self.read_only,
             view: Arc::new(view),
-            schema: std::marker::PhantomData,
+            types: std::marker::PhantomData,
         })
     }
 
+    /// Look up a saved request against the verified durable history.
+    ///
+    /// After an unknown publication outcome, drop all handles of the stopped
+    /// owner and reopen the target with [`Admin::open`] before querying.
+    pub async fn status(
+        &self,
+        request: &MigrationRequest,
+    ) -> Result<MigrationStatus, MigrationError> {
+        self.store
+            .with_stop_notification(|state| state.migration_status(*request))
+    }
+}
+
+impl Admin {
     /// Verify the current source and allocate a token before any transformation.
     pub async fn request(&self, plan: &MigrationPlan) -> Result<MigrationRequest, MigrationError> {
         self.store.with_stop_notification(|state| {
@@ -309,18 +321,6 @@ impl Admin {
                 .ok_or(MigrationError::Temporary)?
                 .migration_request(plan)
         })
-    }
-
-    /// Look up a saved request against the verified durable history.
-    ///
-    /// After an unknown publication outcome, drop all handles of the stopped
-    /// owner and reopen the target with [`Self::open`] before querying.
-    pub async fn status(
-        &self,
-        request: &MigrationRequest,
-    ) -> Result<MigrationStatus, MigrationError> {
-        self.store
-            .with_stop_notification(|state| state.migration_status(*request))
     }
 
     /// Apply a saved request and atomically publish its complete history interval.
@@ -338,9 +338,6 @@ impl Admin {
         plan: &MigrationPlan,
         request: &MigrationRequest,
     ) -> Result<MigrationStatus, MigrationError> {
-        if self.read_only {
-            return Err(MigrationError::ReadOnly);
-        }
         let request = *request;
         request.verify(plan)?;
         let lease = Lease::new(self.store.clone());
@@ -457,12 +454,12 @@ impl Store {
             // An administrative owner can apply a plan without mounting the old
             // Rust schema. Capture its unaffected rows too, in case it remains
             // unbound until publication.
-            for step in &plan.steps {
+            for step in plan.steps() {
                 affected.extend(step.history().tables.values().map(|table| table.id));
             }
         }
         let prepared = snapshot.prepare(plan, &affected, canceled)?;
-        let destination = plan.destination()?;
+        let destination = plan.destination();
         loop {
             check_canceled(canceled)?;
             let (live, basis, sequences) = self.with_stop_notification(|state| {

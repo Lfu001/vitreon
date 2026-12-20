@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Date, Decimal, F64, Scalar, ScalarValue, Timestamp, Uuid};
+use crate::{
+    Date, Decimal, DecimalPrecision, F64, Scalar, ScalarValue, Timestamp, Uuid, ValidDecimalScale,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScalarType {
@@ -58,9 +60,10 @@ pub(crate) fn decode<V: ScalarValue>(value: Value) -> Option<V> {
 }
 
 macro_rules! scalar_codec {
-    ([$($generic:tt)*] $scalar:ty, $kind:expr, $variant:ident, $encode:expr, $decode:expr) => {
+    ([$($generic:tt)*] $scalar:ty $(where $bound:ty: $valid:path)?,
+      $kind:expr, $variant:ident, $encode:expr, $decode:expr) => {
         #[allow(private_interfaces)]
-        impl<$($generic)*> Codec for $scalar {
+        impl<$($generic)*> Codec for $scalar $(where $bound: $valid)? {
             const PERSISTENT_TYPE: ScalarType = ScalarType { kind: $kind, nullable: false };
 
             fn persist_encode(&self) -> Value {
@@ -94,7 +97,8 @@ scalar_codec!([] Date, Kind::Date, Date, |v: &Date| v.days_since_epoch(), |v| {
 scalar_codec!([] Timestamp, Kind::Timestamp, Timestamp, |v: &Timestamp| v.micros_since_epoch(), |v| {
     Some(Timestamp::from_micros_since_epoch(v))
 });
-scalar_codec!([const P: u32, const S: u32] Decimal<P, S>, Kind::Decimal(P, S), Decimal,
+scalar_codec!([const P: u32, const S: u32] Decimal<P, S>
+    where DecimalPrecision<P>: ValidDecimalScale<S>, Kind::Decimal(P, S), Decimal,
     |v: &Decimal<P, S>| v.coefficient(), |v| Decimal::from_coefficient(v).ok()
 );
 

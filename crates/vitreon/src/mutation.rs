@@ -5,64 +5,191 @@ use std::{
 };
 
 use crate::{
-    BatchLimitError, BindError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, Expr, IntoExpr, Operation, Param, ParamLayout, Params, Predicate, PrepareError,
+    BatchLimitError, Column, EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError,
+    Expr, HasPrimaryKey, IntoExpr, Operation, ParamLayout, Params, Predicate, PrepareError,
     ScalarValue, Table, WriteOperation,
     concurrency::RowId,
     database::Data,
     expression::matches,
+    input::{AnyLayout, Combined, InputLayout, MergeLayout, Uses},
+    membership::TableSource,
     migration::Encoding,
     operation::sealed,
     persistent::Layout,
-    schema::{Invariant, logical_name},
+    record::{
+        BatchInput, FieldToken, KeyShape, NoFields, ParameterInput, Position, Record, Without,
+        primary_key_columns,
+    },
+    schema::{Invariant, SingleKeyAt, logical_name},
     transaction::IdentitySlot,
 };
 
+mod point;
+pub use point::{KeyValues, PointKey, PrimaryColumns, ShiftFirst, UniqueAt};
+
 /// An insert or primary-key upsert awaiting its typed input mapping.
-pub struct InsertBuilder<T> {
+pub struct InsertBuilder<T, Mode = NewRow> {
     upsert: bool,
-    table: PhantomData<fn() -> T>,
+    types: Invariant<(T, Mode)>,
 }
+
+#[doc(hidden)]
+pub struct NewRow;
+
+#[doc(hidden)]
+pub struct ReplaceRow;
 
 impl<T: Table> InsertBuilder<T> {
     #[doc(hidden)]
     pub fn __new() -> Self {
         Self {
             upsert: false,
-            table: PhantomData,
+            types: PhantomData,
         }
     }
 
+    /// Insert with a generated value for the table's sole `i64` primary key.
+    ///
+    /// Pass the derived `TableIdentityValues` struct, with the table's name
+    /// in place of `Table`, to map every other column to a parameter slot.
+    /// For a table with only its primary key, pass `()`.
+    /// The generated key is available after commit.
+    ///
+    /// ```
+    /// use vitreon::{Schema, Table, pipeline};
+    ///
+    /// type Identity = i64;
+    ///
+    /// #[derive(Table)]
+    /// struct Item {
+    ///     code: String,
+    ///     #[vitreon(primary_key)]
+    ///     id: Identity,
+    ///     count: i64,
+    /// }
+    ///
+    /// #[derive(Schema)]
+    /// struct Shop { items: Item }
+    ///
+    /// #[derive(vitreon::Params)]
+    /// struct NewItem { count: i64, code: String }
+    ///
+    /// let add = pipeline! {
+    ///     schema: Shop,
+    ///     params: NewItem as p,
+    ///     operation: Item::insert().generated_identity(ItemIdentityValues {
+    ///         code: p.code,
+    ///         count: p.count,
+    ///     }),
+    /// };
+    /// ```
+    ///
+    /// ```compile_fail,E0063
+    /// use vitreon::{ParamLayout, Table};
+    ///
+    /// #[derive(Table)]
+    /// struct Item {
+    ///     #[vitreon(primary_key)]
+    ///     id: i64,
+    ///     code: String,
+    ///     count: i64,
+    /// }
+    ///
+    /// let code = ParamLayout::<String>::new().slots();
+    /// let incomplete = Item::insert().generated_identity(ItemIdentityValues { code });
+    /// ```
+    ///
+    /// ```compile_fail,E0271
+    /// use vitreon::Table;
+    ///
+    /// type Key = i32;
+    ///
+    /// #[derive(Table)]
+    /// struct Item {
+    ///     #[vitreon(primary_key)]
+    ///     id: Key,
+    /// }
+    ///
+    /// let invalid = Item::insert().generated_identity::<(), _>(());
+    /// ```
+    ///
+    /// A mapping cannot assign the same column twice.
+    ///
+    /// ```compile_fail,E0062
+    /// use vitreon::{ParamLayout, Table};
+    ///
+    /// #[derive(Table)]
+    /// struct Item {
+    ///     #[vitreon(primary_key)]
+    ///     id: i64,
+    ///     count: i64,
+    /// }
+    ///
+    /// let count = ParamLayout::<i64>::new().slots();
+    /// let invalid = Item::insert().generated_identity(ItemIdentityValues { count, count });
+    /// ```
+    pub fn generated_identity<P: Params, I>(
+        self,
+        values: T::__IdentityValues<P>,
+    ) -> IdentityInsert<T, P>
+    where
+        T::__Fields:
+            Record<Key = SingleKeyAt<I>> + Without<I> + Position<I, Field: FieldToken<Value = i64>>,
+        T::__IdentityValues<P>: IdentityValues<<T::__Fields as Without<I>>::Rest, P>,
+    {
+        let mut slots = Vec::new();
+        <T::__Fields as Without<I>>::Rest::slot_indices(values.__values(), &mut slots);
+        IdentityInsert {
+            key: <T::__Fields as Position<I>>::INDEX,
+            slots,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<T: Table> InsertBuilder<T, ReplaceRow>
+where
+    <T::__Fields as Record>::Key: KeyShape<Presence = HasPrimaryKey>,
+{
     #[doc(hidden)]
     pub fn __upsert() -> Self {
         Self {
             upsert: true,
-            table: PhantomData,
+            types: PhantomData,
         }
     }
+}
 
+impl<T: Table, Mode> InsertBuilder<T, Mode> {
     /// Map each destination column to the parameter reference in its named slot.
-    pub fn values(self, slots: T::Slots) -> Insert<T>
+    ///
+    /// Every slot in the mapping must come from the same input layout.
+    ///
+    /// ```compile_fail,E0308
+    /// use vitreon::{Params, Table};
+    ///
+    /// #[derive(Table, Params)]
+    /// struct Item { id: i64, count: i64 }
+    ///
+    /// #[derive(Params)]
+    /// struct Source { id: i64 }
+    ///
+    /// let wrong = Item::insert().values(ItemSlots {
+    ///     id: Source::layout().slots().id,
+    ///     count: Item::layout().slots().count,
+    /// });
+    /// ```
+    pub fn values<P: Params>(self, slots: T::__SlotsFor<P>) -> Insert<T, P>
     where
         T: Params,
-        T::Slots: InsertSlots<T>,
+        T::__SlotsFor<P>: InsertSlots<T, P>,
     {
+        let mut indices = Vec::new();
+        T::__Fields::slot_indices(slots.__values(), &mut indices);
         Insert {
-            slots: slots.__positions(),
+            slots: indices,
             upsert: self.upsert,
             table: PhantomData,
-        }
-    }
-
-    /// Generate the value of a table's single `i64` primary key column.
-    ///
-    /// Supply each other column with [`IdentityInsert::value`]. The generated
-    /// key is the command's output if the transaction commits.
-    pub fn generated_identity(self, column: Column<T, i64>) -> IdentityInsert<T> {
-        IdentityInsert {
-            column,
-            upsert: self.upsert,
-            inputs: Vec::new(),
         }
     }
 
@@ -76,8 +203,17 @@ impl<T: Table> InsertBuilder<T> {
 }
 
 #[doc(hidden)]
-pub trait InsertSlots<T>: Send + Sync + 'static {
-    fn __positions(&self) -> Vec<(TypeId, usize)>;
+pub trait InsertSlots<T: Table, P: Params>: Send + Sync + 'static {
+    fn __values(&self) -> <T::__Fields as Record>::Slots<P>;
+}
+
+#[doc(hidden)]
+pub trait IdentityValues<R: Record, P: Params> {
+    fn __values(self) -> R::Slots<P>;
+}
+
+impl<P: Params> IdentityValues<NoFields, P> for () {
+    fn __values(self) {}
 }
 
 /// A typed set of rows for one batch insert or upsert.
@@ -117,31 +253,21 @@ impl<T: Table> Batch<T> {
 
 impl<T: Table> Params for Batch<T> {
     type Slots = ();
+    type __Input = BatchInput<T>;
+    type __SlotsFor<P: Params> = ();
+
     fn __slots() -> Self::Slots {}
 
-    fn __migration_fields() -> Option<Vec<crate::StoredColumn>> {
-        T::__persistent_columns()
-    }
-
-    fn __migration_batch_rows(&self) -> Option<usize> {
-        Some(self.0.len())
-    }
-
-    fn __encode_params(&self) -> Result<EncodedParams, BindError> {
-        let rows = self
-            .0
-            .iter()
-            .map(T::__encode_row)
-            .collect::<Result<_, _>>()?;
-        Ok(EncodedParams::Batch(rows))
+    fn __input(&self) -> <Self::__Input as ParameterInput>::Refs<'_> {
+        &self.0
     }
 }
 
 /// An insert or upsert that reports the number of rows inserted or replaced.
-pub struct Insert<T> {
-    slots: Vec<(TypeId, usize)>,
+pub struct Insert<T, P = T> {
+    slots: Vec<usize>,
     upsert: bool,
-    table: Invariant<T>,
+    table: Invariant<(T, P)>,
 }
 
 /// A batch insert or upsert that reports the number of rows inserted or replaced.
@@ -157,51 +283,27 @@ pub struct BatchInsert<T> {
 /// or aborting the transaction may leave a gap, and commit order can differ
 /// from reservation order. An explicitly supplied primary key can conflict
 /// with the generated value, in which case normal constraint checking applies.
-pub struct IdentityInsert<T> {
-    column: Column<T, i64>,
-    upsert: bool,
-    inputs: Vec<(usize, TypeId, usize)>,
+pub struct IdentityInsert<T, P = ()> {
+    key: usize,
+    slots: Vec<usize>,
+    types: Invariant<(T, P)>,
 }
 
-impl<T: Table> IdentityInsert<T> {
-    /// Map a non-identity column to a parameter of the same scalar type.
-    pub fn value<V: ScalarValue>(mut self, column: Column<T, V>, value: Param<V>) -> Self {
-        let (layout, source) = value.__slot();
-        self.inputs.push((column.index, layout, source));
-        self
-    }
-}
+impl<T: Table, P: Params> sealed::Operation for IdentityInsert<T, P> {
+    type Tables = TableSource<T>;
+    type Layout = Uses<P>;
 
-impl<T: Table> sealed::Operation for IdentityInsert<T> {
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
     }
 
-    fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
-        if self.upsert {
-            return Err(PrepareError::IdentityUpsert);
-        }
-        if T::__PRIMARY_KEY_POSITIONS != [self.column.index] {
-            return Err(PrepareError::InvalidIdentityColumn);
-        }
-        let mut mapped = HashSet::from([self.column.index]);
-        for &(destination, layout, _) in &self.inputs {
-            if layout != params {
-                return Err(PrepareError::ParameterLayoutMismatch);
-            }
-            if destination >= T::__COLUMN_COUNT || !mapped.insert(destination) {
-                return Err(PrepareError::InvalidIdentityMapping);
-            }
-        }
-        if mapped.len() != T::__COLUMN_COUNT {
-            return Err(PrepareError::InvalidIdentityMapping);
-        }
+    fn validate(&self, _: TypeId) -> Result<(), PrepareError> {
         Ok(())
     }
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Write<i64> for IdentityInsert<T> {
+impl<T: Table, P: Params> sealed::Write<i64> for IdentityInsert<T, P> {
     fn execute(
         &self,
         data: &mut Data,
@@ -210,25 +312,19 @@ impl<T: Table> sealed::Write<i64> for IdentityInsert<T> {
         touched: &mut HashSet<RowId>,
     ) -> Result<i64, ExecutionError> {
         let id = identity.reserve(TypeId::of::<T>())?;
-        let mut row = vec![EncodedScalar::new(id); T::__COLUMN_COUNT];
-        for &(destination, _, source) in &self.inputs {
-            row[destination] = params.scalar(source).clone();
-        }
+        let mut row = Vec::with_capacity(T::__Fields::LEN);
+        let (before, after) = self.slots.split_at(self.key);
+        row.extend(before.iter().map(|&source| params.scalar(source).clone()));
+        row.push(EncodedScalar::new(id));
+        row.extend(after.iter().map(|&source| params.scalar(source).clone()));
         insert::<T>(data, [EvalRow::table(row)], false, touched)?;
         Ok(id)
     }
 }
 
-impl<T: Table> Operation for IdentityInsert<T> {}
-impl<T: Table> WriteOperation for IdentityInsert<T> {
+impl<T: Table, P: Params> Operation for IdentityInsert<T, P> {}
+impl<T: Table, P: Params> WriteOperation for IdentityInsert<T, P> {
     type Output = i64;
-}
-
-fn validate_upsert<T: Table>(upsert: bool) -> Result<(), PrepareError> {
-    if upsert && T::__PRIMARY_KEY_POSITIONS.is_empty() {
-        return Err(PrepareError::MissingPrimaryKey);
-    }
-    Ok(())
 }
 
 fn insert<T: Table>(
@@ -277,12 +373,12 @@ fn insert<T: Table>(
 }
 
 fn primary_key<T: Table>(row: &EvalRow) -> Result<Option<EncodedRow>, ExecutionError> {
-    if T::__PRIMARY_KEY_POSITIONS.is_empty() {
+    if T::__Fields::KEY_LEN == 0 {
         return Ok(None);
     }
     let fields = row.get::<EncodedRow>();
-    let mut key = Vec::with_capacity(T::__PRIMARY_KEY_POSITIONS.len());
-    for &index in T::__PRIMARY_KEY_POSITIONS {
+    let mut key = Vec::with_capacity(T::__Fields::KEY_LEN);
+    for (index, _) in primary_key_columns::<T>() {
         let field = &fields[index];
         if field.is_null() {
             return Err(ExecutionError::NullPrimaryKey);
@@ -305,7 +401,7 @@ fn validate_primary_key<T: Table>(rows: &[EvalRow]) -> Result<(), ExecutionError
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Write<u64> for Insert<T> {
+impl<T: Table, P: Params> sealed::Write<u64> for Insert<T, P> {
     fn execute(
         &self,
         data: &mut Data,
@@ -316,25 +412,23 @@ impl<T: Table> sealed::Write<u64> for Insert<T> {
         let row: EncodedRow = self
             .slots
             .iter()
-            .map(|&(_, index)| params.scalar(index).clone())
+            .map(|&index| params.scalar(index).clone())
             .collect();
         insert::<T>(data, [EvalRow::table(row)], self.upsert, touched)
     }
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Operation for Insert<T> {
+impl<T: Table, P: Params> sealed::Operation for Insert<T, P> {
+    type Tables = TableSource<T>;
+    type Layout = Uses<P>;
+
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
     }
 
-    fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
-        validate_upsert::<T>(self.upsert)?;
-        if self.slots.iter().all(|&(layout, _)| layout == params) {
-            Ok(())
-        } else {
-            Err(PrepareError::ParameterLayoutMismatch)
-        }
+    fn validate(&self, _: TypeId) -> Result<(), PrepareError> {
+        Ok(())
     }
 
     fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
@@ -343,7 +437,7 @@ impl<T: Table> sealed::Operation for Insert<T> {
             .columns
             .iter()
             .zip(&self.slots)
-            .map(|(column, &(_, index))| (column.name, index))
+            .map(|(column, &index)| (column.name, index))
             .collect();
         slots.sort_unstable_by_key(|&(name, _)| name);
         let mut descriptor = Encoding::new(b"vitreon.migration.insert.v1");
@@ -380,12 +474,14 @@ impl<T: Table> sealed::Write<u64> for BatchInsert<T> {
 
 #[allow(private_interfaces)]
 impl<T: Table> sealed::Operation for BatchInsert<T> {
+    type Tables = TableSource<T>;
+    type Layout = Uses<Batch<T>>;
+
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
     }
 
     fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
-        validate_upsert::<T>(self.upsert)?;
         if params != TypeId::of::<Batch<T>>() {
             return Err(PrepareError::ParameterLayoutMismatch);
         }
@@ -425,32 +521,77 @@ struct Assignment {
 }
 
 /// An update that contributes the number of matched rows as its output.
-pub struct Update<T> {
+pub struct Update<T, L = AnyLayout, State = Assigned> {
     filters: Vec<Expr<T, Option<bool>>>,
     assignments: Vec<Assignment>,
+    types: Invariant<(L, State)>,
 }
 
-impl<T: Table> Update<T> {
+/// An update awaiting its first assignment.
+///
+/// A draft may be filtered, but it becomes an operation only after a call to
+/// [`set`](Update::set).
+///
+/// ```compile_fail,E0277
+/// use vitreon::{Schema, Table, pipeline};
+///
+/// #[derive(Table)]
+/// struct Item { count: i64 }
+///
+/// #[derive(Schema)]
+/// struct Shop { items: Item }
+///
+/// let draft = Item::update().filter(Item::count.gt(0));
+/// let update = pipeline! { schema: Shop, operation: draft };
+/// ```
+pub type UpdateDraft<T> = Update<T, AnyLayout, Unassigned>;
+
+#[doc(hidden)]
+pub struct Unassigned;
+#[doc(hidden)]
+pub struct Assigned;
+
+impl<T: Table> UpdateDraft<T> {
     #[doc(hidden)]
     pub fn __new() -> Self {
         Self {
             filters: Vec::new(),
             assignments: Vec::new(),
+            types: PhantomData,
+        }
+    }
+}
+
+impl<T: Table, L: InputLayout, State> Update<T, L, State> {
+    /// Update only rows whose predicate is TRUE. Multiple filters run in order.
+    pub fn filter<M: InputLayout>(
+        mut self,
+        predicate: Expr<T, impl Predicate, M>,
+    ) -> Update<T, Combined<L, M>, State>
+    where
+        L: MergeLayout<M>,
+    {
+        self.filters.push(predicate.predicate().erase_layout());
+        Update {
+            filters: self.filters,
+            assignments: self.assignments,
+            types: PhantomData,
         }
     }
 
-    /// Update only rows whose predicate is TRUE. Multiple filters run in order.
-    pub fn filter(mut self, predicate: Expr<T, impl Predicate>) -> Self {
-        self.filters.push(predicate.predicate());
-        self
-    }
-
     /// Assign a value to a column. Each expression reads the row before the update.
-    pub fn set<V: ScalarValue>(mut self, column: Column<T, V>, value: impl IntoExpr<T, V>) -> Self {
+    pub fn set<V: ScalarValue, E: IntoExpr<T, V>>(
+        mut self,
+        column: Column<T, V>,
+        value: E,
+    ) -> Update<T, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         let value = value.into_expr();
         let for_validation = value.clone();
         self.assignments.push(Assignment {
-            name: logical_name(column.name),
+            name: logical_name(column.name()),
             fingerprint: value.migration_fingerprint(),
             validate: Box::new(move |params| for_validation.validate(params)),
             apply: Box::new(move |row, params, updated| {
@@ -458,12 +599,35 @@ impl<T: Table> Update<T> {
                 Ok(())
             }),
         });
-        self
+        Update {
+            filters: self.filters,
+            assignments: self.assignments,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<T: Table, L: InputLayout> Update<T, L> {
+    /// Require equality with every component of a declared unique key.
+    /// Add any other filters before choosing the key.
+    pub fn filter_key<M: InputLayout>(
+        mut self,
+        key: PointKey<T, M>,
+    ) -> PointMutation<Update<T, Combined<L, M>>>
+    where
+        L: MergeLayout<M>,
+    {
+        self.filters.extend(key.filters);
+        PointMutation(Update {
+            filters: self.filters,
+            assignments: self.assignments,
+            types: PhantomData,
+        })
     }
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Write<u64> for Update<T> {
+impl<T: Table, L: InputLayout> sealed::Write<u64> for Update<T, L> {
     fn execute(
         &self,
         data: &mut Data,
@@ -494,7 +658,10 @@ impl<T: Table> sealed::Write<u64> for Update<T> {
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Operation for Update<T> {
+impl<T: Table, L: InputLayout> sealed::Operation for Update<T, L> {
+    type Tables = TableSource<T>;
+    type Layout = L;
+
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
     }
@@ -529,8 +696,9 @@ impl<T: Table> sealed::Operation for Update<T> {
 }
 
 /// A deletion that contributes the number of removed rows as its output.
-pub struct Delete<T> {
+pub struct Delete<T, L = AnyLayout> {
     filters: Vec<Expr<T, Option<bool>>>,
+    layout: Invariant<L>,
 }
 
 impl<T: Table> Delete<T> {
@@ -538,18 +706,46 @@ impl<T: Table> Delete<T> {
     pub fn __new() -> Self {
         Self {
             filters: Vec::new(),
+            layout: PhantomData,
+        }
+    }
+}
+
+impl<T: Table, L: InputLayout> Delete<T, L> {
+    /// Delete only rows whose predicate is TRUE. Multiple filters run in order.
+    pub fn filter<M: InputLayout>(
+        mut self,
+        predicate: Expr<T, impl Predicate, M>,
+    ) -> Delete<T, Combined<L, M>>
+    where
+        L: MergeLayout<M>,
+    {
+        self.filters.push(predicate.predicate().erase_layout());
+        Delete {
+            filters: self.filters,
+            layout: PhantomData,
         }
     }
 
-    /// Delete only rows whose predicate is TRUE. Multiple filters run in order.
-    pub fn filter(mut self, predicate: Expr<T, impl Predicate>) -> Self {
-        self.filters.push(predicate.predicate());
-        self
+    /// Require equality with every component of a declared unique key.
+    /// Additional filters can narrow the match further.
+    pub fn filter_key<M: InputLayout>(
+        mut self,
+        key: PointKey<T, M>,
+    ) -> PointMutation<Delete<T, Combined<L, M>>>
+    where
+        L: MergeLayout<M>,
+    {
+        self.filters.extend(key.filters);
+        PointMutation(Delete {
+            filters: self.filters,
+            layout: PhantomData,
+        })
     }
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Write<u64> for Delete<T> {
+impl<T: Table, L: InputLayout> sealed::Write<u64> for Delete<T, L> {
     fn execute(
         &self,
         data: &mut Data,
@@ -573,7 +769,10 @@ impl<T: Table> sealed::Write<u64> for Delete<T> {
 }
 
 #[allow(private_interfaces)]
-impl<T: Table> sealed::Operation for Delete<T> {
+impl<T: Table, L: InputLayout> sealed::Operation for Delete<T, L> {
+    type Tables = TableSource<T>;
+    type Layout = L;
+
     fn tables(&self) -> Vec<TypeId> {
         vec![TypeId::of::<T>()]
     }
@@ -607,7 +806,7 @@ fn has_unique_target<T: Table>(
         .collect();
     let included =
         |key: &[String]| !key.is_empty() && key.iter().all(|name| columns.contains(name.as_str()));
-    included(&table.definition.logical().key)
+    included(&table.definition.logical_key())
         || layout.definition.constraints.iter().any(|constraint| {
             constraint.table == table.definition.name
                 && matches!(constraint.kind, crate::persistent::ConstraintKind::Unique)
@@ -626,13 +825,90 @@ fn describe_filters<T: Table>(
     Some(())
 }
 
-macro_rules! write_operation {
-    ($($operation:ident),+) => {
-        $(
-            impl<T: Table> Operation for $operation<T> {}
-            impl<T: Table> WriteOperation for $operation<T> { type Output = u64; }
-        )+
-    };
+impl<T: Table, P: Params> Operation for Insert<T, P> {}
+impl<T: Table, P: Params> WriteOperation for Insert<T, P> {
+    type Output = u64;
 }
 
-write_operation!(Insert, BatchInsert, Update, Delete);
+impl<T: Table> Operation for BatchInsert<T> {}
+impl<T: Table> WriteOperation for BatchInsert<T> {
+    type Output = u64;
+}
+
+impl<T: Table, L: InputLayout> Operation for Update<T, L> {}
+impl<T: Table, L: InputLayout> WriteOperation for Update<T, L> {
+    type Output = u64;
+}
+
+impl<T: Table, L: InputLayout> Operation for Delete<T, L> {}
+impl<T: Table, L: InputLayout> WriteOperation for Delete<T, L> {
+    type Output = u64;
+}
+
+/// An update or deletion restricted to a declared primary or UNIQUE key.
+///
+/// Obtain it by choosing a [`PointKey`] with [`Update::filter_key`] or
+/// [`Delete::filter_key`].
+pub struct PointMutation<O>(O);
+
+impl<T: Table, L: InputLayout> PointMutation<Update<T, L>> {
+    /// Further restrict the rows eligible for the update.
+    pub fn filter<M: InputLayout>(
+        self,
+        predicate: Expr<T, impl Predicate, M>,
+    ) -> PointMutation<Update<T, Combined<L, M>>>
+    where
+        L: MergeLayout<M>,
+    {
+        PointMutation(self.0.filter(predicate))
+    }
+}
+
+impl<T: Table, L: InputLayout> PointMutation<Delete<T, L>> {
+    /// Further restrict the rows eligible for the deletion.
+    pub fn filter<M: InputLayout>(
+        self,
+        predicate: Expr<T, impl Predicate, M>,
+    ) -> PointMutation<Delete<T, Combined<L, M>>>
+    where
+        L: MergeLayout<M>,
+    {
+        PointMutation(self.0.filter(predicate))
+    }
+}
+
+impl<O: WriteOperation<Output = u64>> Operation for PointMutation<O> {}
+impl<O: WriteOperation<Output = u64>> WriteOperation for PointMutation<O> {
+    type Output = u64;
+}
+
+#[allow(private_interfaces)]
+impl<O: WriteOperation<Output = u64>> sealed::Operation for PointMutation<O> {
+    type Tables = O::Tables;
+    type Layout = O::Layout;
+
+    fn tables(&self) -> Vec<TypeId> {
+        self.0.tables()
+    }
+
+    fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
+        self.0.validate(params)
+    }
+
+    fn migration_fingerprint(&self, layout: &Layout) -> Option<[u8; 32]> {
+        self.0.migration_fingerprint(layout)
+    }
+}
+
+#[allow(private_interfaces)]
+impl<O: WriteOperation<Output = u64>> sealed::Write<u64> for PointMutation<O> {
+    fn execute(
+        &self,
+        data: &mut Data,
+        params: &EncodedParams,
+        identity: &mut IdentitySlot<'_>,
+        touched: &mut HashSet<RowId>,
+    ) -> Result<u64, ExecutionError> {
+        self.0.execute(data, params, identity, touched)
+    }
+}

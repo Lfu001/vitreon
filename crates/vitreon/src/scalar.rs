@@ -19,9 +19,6 @@ pub trait ScalarValue: sealed::ScalarValue + Clone + Ord + Hash + Send + Sync + 
     type Truth: Predicate;
 
     #[doc(hidden)]
-    const __VALID_TYPE: bool = true;
-
-    #[doc(hidden)]
     fn __value(self) -> Option<Self::Value>;
     #[doc(hidden)]
     fn __as_value(&self) -> Option<&Self::Value>;
@@ -55,17 +52,16 @@ impl Predicate for Option<bool> {
 }
 
 macro_rules! non_null_scalar {
-    ([$($generic:tt)*] $scalar:ty $(, $valid:expr)?) => {
-        impl<$($generic)*> sealed::ScalarValue for $scalar {}
-        impl<$($generic)*> ScalarValue for $scalar {
+    ([$($generic:tt)*] $scalar:ty $(where $bound:ty: $valid:path)?) => {
+        impl<$($generic)*> sealed::ScalarValue for $scalar $(where $bound: $valid)? {}
+        impl<$($generic)*> ScalarValue for $scalar $(where $bound: $valid)? {
             type Value = Self;
             type Truth = bool;
-            $(const __VALID_TYPE: bool = $valid;)?
             fn __value(self) -> Option<Self> { Some(self) }
             fn __as_value(&self) -> Option<&Self> { Some(self) }
             fn __truth(value: Option<bool>) -> bool { value.expect("non-null operands") }
         }
-        impl<$($generic)*> Scalar for $scalar {}
+        impl<$($generic)*> Scalar for $scalar $(where $bound: $valid)? {}
     };
 }
 
@@ -75,7 +71,9 @@ non_null_scalar!([] i64);
 non_null_scalar!([] String);
 non_null_scalar!([] Vec<u8>);
 non_null_scalar!([] F64);
-non_null_scalar!([const P: u32, const S: u32] Decimal<P, S>, P >= 1 && P <= 38 && S <= P);
+non_null_scalar!([const P: u32, const S: u32] Decimal<P, S>
+    where DecimalPrecision<P>: ValidDecimalScale<S>
+);
 non_null_scalar!([] Uuid);
 non_null_scalar!([] Date);
 non_null_scalar!([] Timestamp);
@@ -84,8 +82,6 @@ impl<V: Scalar> sealed::ScalarValue for Option<V> {}
 impl<V: Scalar> ScalarValue for Option<V> {
     type Value = V;
     type Truth = Option<bool>;
-    const __VALID_TYPE: bool = V::__VALID_TYPE;
-
     fn __value(self) -> Option<V> {
         self
     }
@@ -167,19 +163,89 @@ impl Hash for F64 {
     }
 }
 
+/// The precision marker used in generic bounds on [`Decimal`].
+pub struct DecimalPrecision<const P: u32>;
+
+/// A valid decimal scale `S` for a [`DecimalPrecision`].
+///
+/// Vitreon implements this trait for every precision in `1..=38` and
+/// each scale in `0..=P`.
+pub trait ValidDecimalScale<const S: u32> {}
+
+macro_rules! decimal_scales {
+    ($precision:literal: $($scale:literal),+) => {
+        $(impl ValidDecimalScale<$scale> for DecimalPrecision<$precision> {})+
+    };
+}
+
+// At each step the descending list's head gives the precision and the
+// remaining values give all smaller positive scales.
+macro_rules! decimal_precisions {
+    () => {};
+    ($precision:literal $(, $rest:literal)*) => {
+        decimal_scales!($precision: $precision $(, $rest)*, 0);
+        decimal_precisions!($($rest),*);
+    };
+}
+
+decimal_precisions!(
+    38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
+    14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+);
+
 /// A fixed-scale decimal with precision `P` and scale `S`.
 ///
 /// Construct it from the signed integer coefficient of `coefficient × 10⁻ˢ`.
-/// Precision is in 1..=38 and scale is in 0..=P.
+/// Precision is in `1..=38` and scale is in `0..=P`.
+///
+/// Use [`ValidDecimalScale`] when naming the type with generic arguments.
+///
+/// ```
+/// use vitreon::{Decimal, DecimalPrecision, ExecutionError, ValidDecimalScale};
+///
+/// fn decimal<const P: u32, const S: u32>(value: i128) -> Result<Decimal<P, S>, ExecutionError>
+/// where
+///     DecimalPrecision<P>: ValidDecimalScale<S>,
+/// {
+///     Decimal::from_coefficient(value)
+/// }
+///
+/// assert_eq!(decimal::<1, 0>(9)?.coefficient(), 9);
+/// assert_eq!(decimal::<38, 38>(-1)?.coefficient(), -1);
+/// assert_eq!(decimal::<1, 0>(10), Err(ExecutionError::DecimalOverflow));
+/// # Ok::<(), ExecutionError>(())
+/// ```
+///
+/// The same bounds apply when the only value in the program is NULL.
+///
+/// ```compile_fail,E0277
+/// use vitreon::{Decimal, Expr};
+///
+/// let _ = Expr::<(), Option<Decimal<2, 3>>>::literal(None);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use vitreon::Decimal;
+///
+/// struct Invalid { amount: Decimal<0, 0> }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use vitreon::{Decimal, Expr};
+///
+/// let _ = Expr::<(), i64>::literal(0).cast::<Decimal<39, 0>>();
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Decimal<const P: u32, const S: u32>(i128);
+pub struct Decimal<const P: u32, const S: u32>(i128)
+where
+    DecimalPrecision<P>: ValidDecimalScale<S>;
 
-impl<const P: u32, const S: u32> Decimal<P, S> {
-    /// Check the precision, scale, and coefficient before constructing a value.
+impl<const P: u32, const S: u32> Decimal<P, S>
+where
+    DecimalPrecision<P>: ValidDecimalScale<S>,
+{
+    /// Reject a coefficient that exceeds the declared precision.
     pub fn from_coefficient(coefficient: i128) -> Result<Self, ExecutionError> {
-        if !Self::__VALID_TYPE {
-            return Err(ExecutionError::InvalidDecimalType);
-        }
         if coefficient.unsigned_abs() >= 10_u128.pow(P) {
             return Err(ExecutionError::DecimalOverflow);
         }

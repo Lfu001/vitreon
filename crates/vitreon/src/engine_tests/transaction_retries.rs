@@ -3,9 +3,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use db::{
-    AbortCause, Batch, CommitError, Database, ExecutionError, Group, Operation, ParamLayout,
-    Params, Pipeline, PipelineDescriptor, Prepared, ReadError, RetryPolicy, Schema, SubmitError,
-    Table, Target, TicketError, Transaction, Update, table::TableOperations,
+    AbortCause, Batch, CommitError, Database, ExecutionError, Group, ParamLayout, Params, Pipeline,
+    PipelineDescriptor, Prepared, ReadError, RetryPolicy, Schema, SubmitError, Table, Target,
+    TicketError, Transaction, Update, table::TableOperations,
 };
 use futures::executor::block_on;
 
@@ -53,8 +53,8 @@ struct Change {
     quantity: i64,
 }
 
-async fn prepare<P: Params, O: Operation>(
-    db: &Database<Shop>,
+async fn prepare<P: Params, O: db::OperationFor<Shop, P, I>, I>(
+    db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>,
     operation: O,
 ) -> Prepared<Shop, P, O> {
     db.prepare(&Pipeline::<Shop>::new(PipelineDescriptor {
@@ -65,7 +65,7 @@ async fn prepare<P: Params, O: Operation>(
     .unwrap()
 }
 
-async fn shop(initial: &[(i64, i64)]) -> Database<Shop> {
+async fn shop(initial: &[(i64, i64)]) -> Database<Shop, db::ReadWrite, db::TemporaryStorage> {
     let db = Database::create(&Target::temporary()).await.unwrap();
     let put = prepare(&db, Stock::insert().batch()).await;
     let mut tx = db.begin().await.unwrap();
@@ -102,8 +102,8 @@ async fn submit_delivery(
     tx.submit(enc.finish()).await.unwrap();
 }
 
-async fn stock(db: &Database<Shop>) -> Vec<(i64, i64)> {
-    let list = prepare::<(), _>(
+async fn stock(db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>) -> Vec<(i64, i64)> {
+    let list = prepare::<(), _, _>(
         db,
         Stock::select((Stock::sku, Stock::available)).order_by(Stock::sku.asc()),
     )
@@ -122,7 +122,9 @@ async fn stock(db: &Database<Shop>) -> Vec<(i64, i64)> {
     values
 }
 
-async fn reserve(db: &Database<Shop>) -> Prepared<Shop, Change, Update<Stock>> {
+async fn reserve(
+    db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>,
+) -> Prepared<Shop, Change, Update<Stock, db::Uses<Change>>> {
     let params = Change::layout().slots();
     prepare(
         db,
@@ -137,7 +139,9 @@ async fn reserve(db: &Database<Shop>) -> Prepared<Shop, Change, Update<Stock>> {
     .await
 }
 
-async fn adjust(db: &Database<Shop>) -> Prepared<Shop, Change, Update<Stock>> {
+async fn adjust(
+    db: &Database<Shop, db::ReadWrite, db::TemporaryStorage>,
+) -> Prepared<Shop, Change, Update<Stock, db::Uses<Change>>> {
     let params = Change::layout().slots();
     prepare(
         db,
@@ -150,7 +154,7 @@ async fn adjust(db: &Database<Shop>) -> Prepared<Shop, Change, Update<Stock>> {
 
 async fn submit_change(
     tx: &mut Transaction<Shop>,
-    change: &Prepared<Shop, Change, Update<Stock>>,
+    change: &Prepared<Shop, Change, Update<Stock, db::Uses<Change>>>,
     sku: i64,
     quantity: i64,
 ) -> db::WriteTicket<u64> {
@@ -185,7 +189,7 @@ fn readback_conflict_requires_repeating_application_decisions() {
         let db = shop(&[(42, 1), (51, 0)]).await;
         let reserve = reserve(&db).await;
         let adjust = adjust(&db).await;
-        let remaining = prepare::<(), _>(
+        let remaining = prepare::<(), _, _>(
             &db,
             Stock::select(Stock::available).filter(Stock::sku.eq(42)),
         )
@@ -240,19 +244,19 @@ fn replay_evaluates_a_new_branch_and_preserves_order_across_buffers() {
         let db = shop(&[(1, 1), (2, 3), (3, 0), (4, 7)]).await;
         let adjust = adjust(&db).await;
         let params = Change::layout().slots();
-        let gate = prepare::<Change, _>(
+        let gate = prepare::<Change, _, _>(
             &db,
             Stock::select(Stock::available.ge(params.quantity)).filter(Stock::sku.eq(params.sku)),
         )
         .await;
-        let discount = prepare::<Change, _>(
+        let discount = prepare::<Change, _, _>(
             &db,
             Stock::update()
                 .filter(Stock::sku.ge(params.sku).and(Stock::available.ge(3)))
                 .set(Stock::available, Stock::available - params.quantity),
         )
         .await;
-        let follow_up = prepare::<Change, _>(
+        let follow_up = prepare::<Change, _, _>(
             &db,
             Stock::update()
                 .filter(Stock::sku.eq(params.sku).and(Stock::available.eq(1)))
@@ -304,7 +308,7 @@ fn retry_limit_and_replay_execution_failure_are_known_aborts() {
         let db = shop(&[(51, 1)]).await;
         let adjust = adjust(&db).await;
         let insert =
-            prepare::<Stock, _>(&db, Stock::insert().values(Stock::layout().slots())).await;
+            prepare::<Stock, _, _>(&db, Stock::insert().values(Stock::layout().slots())).await;
         let mut disabled = db
             .begin_with_retry_policy(RetryPolicy::new(0))
             .await
@@ -362,7 +366,7 @@ fn a_replayed_aggregate_supplies_a_new_scalar_to_a_set_update() {
     block_on(async {
         let db = shop(&[(1, 1), (2, 2), (3, 4)]).await;
         let insert =
-            prepare::<Delivery, _>(&db, Delivery::insert().values(Delivery::layout().slots()))
+            prepare::<Delivery, _, _>(&db, Delivery::insert().values(Delivery::layout().slots()))
                 .await;
         let mut initial = db.begin().await.unwrap();
         submit_delivery(&mut initial, &insert, 0, 2).await;
@@ -370,7 +374,7 @@ fn a_replayed_aggregate_supplies_a_new_scalar_to_a_set_update() {
         initial.commit().await.unwrap();
 
         let bound_input = ParamLayout::<i64>::new().slots();
-        let total = prepare::<i64, _>(
+        let total = prepare::<i64, _, _>(
             &db,
             Delivery::query()
                 .filter(Delivery::id.ge(bound_input))
@@ -379,7 +383,7 @@ fn a_replayed_aggregate_supplies_a_new_scalar_to_a_set_update() {
         )
         .await;
         let derived_value = ParamLayout::<i64>::new().slots();
-        let restock = prepare::<i64, _>(
+        let restock = prepare::<i64, _, _>(
             &db,
             Stock::update()
                 .filter(Stock::available.lt(derived_value))
@@ -408,13 +412,13 @@ fn write_from_requires_one_row_and_preserves_atomicity() {
         let db = shop(&[(1, 2), (2, 3)]).await;
         let adjust = adjust(&db).await;
         let value = ParamLayout::<i64>::new().slots();
-        let source = prepare::<i64, _>(
+        let source = prepare::<i64, _, _>(
             &db,
             Stock::select(Stock::available).filter(Stock::sku.ge(value)),
         )
         .await;
         let destination =
-            prepare::<i64, _>(&db, Stock::update().set(Stock::available, value)).await;
+            prepare::<i64, _, _>(&db, Stock::update().set(Stock::available, value)).await;
 
         for (minimum_sku, actual) in [(3, 0), (1, 2)] {
             let mut tx = db.begin().await.unwrap();
@@ -440,13 +444,14 @@ fn write_from_requires_one_row_and_preserves_atomicity() {
 fn replay_keeps_application_row_destructors_out_of_the_engine() {
     block_on(async {
         let db = shop(&[(1, 1)]).await;
-        let list = prepare::<(), _>(
+        let list = prepare::<(), _, _>(
             &db,
             Tracked::select((Tracked::quantity, Tracked::label)).filter(Tracked::id.eq(1)),
         )
         .await;
         let insert =
-            prepare::<Tracked, _>(&db, Tracked::insert().values(Tracked::layout().slots())).await;
+            prepare::<Tracked, _, _>(&db, Tracked::insert().values(Tracked::layout().slots()))
+                .await;
         let batch = prepare(&db, Tracked::insert().batch()).await;
         let mut seed = db.begin().await.unwrap();
         let mut enc = seed.encoder();
@@ -476,7 +481,7 @@ fn replay_keeps_application_row_destructors_out_of_the_engine() {
         seed.commit().await.unwrap();
         assert_eq!(ROW_DROPS.load(Ordering::Relaxed), 2);
 
-        let increment = prepare::<(), _>(
+        let increment = prepare::<(), _, _>(
             &db,
             Tracked::update()
                 .filter(Tracked::id.eq(1))
@@ -515,7 +520,7 @@ fn replay_keeps_application_row_destructors_out_of_the_engine() {
 fn readback_keeps_command_local_values_and_bad_output_leaves_commit_intact() {
     block_on(async {
         let db = shop(&[(42, 3)]).await;
-        let remaining = prepare::<(), _>(&db, Stock::select(Stock::available)).await;
+        let remaining = prepare::<(), _, _>(&db, Stock::select(Stock::available)).await;
         let reserve = reserve(&db).await;
         let mut foreign = db.begin().await.unwrap();
         let wrong_write = submit_change(&mut foreign, &reserve, 42, 1).await;
@@ -556,7 +561,7 @@ fn readback_keeps_command_local_values_and_bad_output_leaves_commit_intact() {
 fn unsuccessful_readback_does_not_expose_an_attempt() {
     block_on(async {
         let db = shop(&[(42, 1)]).await;
-        let remaining = prepare::<(), _>(&db, Stock::select(Stock::available)).await;
+        let remaining = prepare::<(), _, _>(&db, Stock::select(Stock::available)).await;
         let reserve = reserve(&db).await;
         let mut first = db.begin().await.unwrap();
         let mut second = db.begin().await.unwrap();

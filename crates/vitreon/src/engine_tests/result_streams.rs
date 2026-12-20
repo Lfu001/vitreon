@@ -10,7 +10,7 @@ use std::{
 
 use db::{
     AbortCause, Batch, BatchLimitError, BatchedError, BatchedReadTicket, Bound, CommitError,
-    Database, ExecutionError, Expr, Group, InnerJoin, Operation, ParamLayout, Params, Pipeline,
+    Database, ExecutionError, Expr, Group, InnerJoin, ParamLayout, Params, Pipeline,
     PipelineDescriptor, Prepared, ReadOperation, Schema, StreamError, StreamOptions, SubmitError,
     Table, Target, Transaction, table::TableOperations,
 };
@@ -36,8 +36,8 @@ struct Catalog {
     audit: Audit,
 }
 
-async fn prepare<P: Params, O: Operation>(
-    db: &Database<Catalog>,
+async fn prepare<P: Params, O: db::OperationFor<Catalog, P, I>, I>(
+    db: &Database<Catalog, db::ReadWrite, db::TemporaryStorage>,
     operation: O,
 ) -> Prepared<Catalog, P, O> {
     db.prepare(&Pipeline::<Catalog>::new(PipelineDescriptor {
@@ -48,7 +48,7 @@ async fn prepare<P: Params, O: Operation>(
     .unwrap()
 }
 
-async fn catalog(items: &[(i64, i64)]) -> Database<Catalog> {
+async fn catalog(items: &[(i64, i64)]) -> Database<Catalog, db::ReadWrite, db::TemporaryStorage> {
     let db = Database::create(&Target::temporary()).await.unwrap();
     let insert = prepare(&db, Item::insert().batch()).await;
     let batch = Batch::try_from_iter(
@@ -83,7 +83,10 @@ async fn submit_read<O: ReadOperation>(
     read
 }
 
-async fn record_audit(tx: &mut Transaction<Catalog>, db: &Database<Catalog>) {
+async fn record_audit(
+    tx: &mut Transaction<Catalog>,
+    db: &Database<Catalog, db::ReadWrite, db::TemporaryStorage>,
+) {
     let insert = prepare(db, Audit::insert().values(Audit::layout().slots())).await;
     let mut commands = tx.encoder();
     commands
@@ -92,7 +95,7 @@ async fn record_audit(tx: &mut Transaction<Catalog>, db: &Database<Catalog>) {
     tx.submit(commands.finish()).await.unwrap();
 }
 
-async fn audit_is_empty(db: &Database<Catalog>) {
+async fn audit_is_empty(db: &Database<Catalog, db::ReadWrite, db::TemporaryStorage>) {
     let list = prepare(db, Audit::select(Audit::id)).await;
     let mut tx = db.begin().await.unwrap();
     let ticket = submit_read(&mut tx, list.bind(()).unwrap(), options(1, 0)).await;
@@ -103,7 +106,7 @@ async fn audit_is_empty(db: &Database<Catalog>) {
     tx.commit().await.unwrap();
 }
 
-async fn set_divisor(db: &Database<Catalog>, divisor: i64) {
+async fn set_divisor(db: &Database<Catalog, db::ReadWrite, db::TemporaryStorage>, divisor: i64) {
     let update = prepare(
         db,
         Item::update()
@@ -517,7 +520,6 @@ fn eager_readback_keeps_the_original_borrow_and_error_enum() {
             | CheckViolation(_)
             | IntegerOverflow
             | DecimalOverflow
-            | InvalidDecimalType
             | NonFiniteFloat
             | InexactResult
             | InvalidConversion

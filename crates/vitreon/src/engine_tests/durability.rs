@@ -11,10 +11,9 @@ use std::{
 };
 
 use db::{
-    BeginError, Constraints, CreateError, Database, Date, Decimal, F64, OpenError, Operation,
-    ParamLayout, Params, Pipeline, PipelineDescriptor, Prepared, Query, RecordError, RequestId,
-    RequestStatus, RequestStatusError, Schema, StorageError, Table, Target, Timestamp, Transaction,
-    Uuid,
+    BeginError, CreateError, Database, Date, Decimal, F64, OpenError, ParamLayout, Params,
+    Pipeline, PipelineDescriptor, Prepared, Query, RecordError, RequestId, RequestStatus,
+    RequestStatusError, Schema, StorageError, Table, Target, Timestamp, Transaction, Uuid,
 };
 use futures::executor::block_on;
 use tempfile::tempdir;
@@ -23,7 +22,9 @@ use tempfile::tempdir;
 struct Item {
     #[vitreon(primary_key)]
     id: i64,
+    #[vitreon(unique)]
     code: Option<String>,
+    #[vitreon(check(gt(0)))]
     count: i32,
 }
 
@@ -47,7 +48,6 @@ struct NewItem {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints)]
 #[allow(dead_code)]
 struct Catalog {
     items: Item,
@@ -60,14 +60,8 @@ struct OtherCatalog {
     items: Item,
 }
 
-fn constraints() -> Constraints {
-    Constraints::new()
-        .unique("item_code", Item::code)
-        .check("positive_count", Item::count.gt(0))
-}
-
-async fn prepare<P: Params, O: Operation>(
-    db: &Database<Catalog>,
+async fn prepare<P: Params, O: db::OperationFor<Catalog, P, I>, I>(
+    db: &Database<Catalog, impl db::AccessMode>,
     operation: O,
 ) -> Prepared<Catalog, P, O> {
     db.prepare(&Pipeline::new(PipelineDescriptor {
@@ -87,10 +81,10 @@ async fn add_item(
     let slots = NewItem::layout().slots();
     let insert = prepare(
         db,
-        Item::insert()
-            .generated_identity(Item::id)
-            .value(Item::code, slots.code)
-            .value(Item::count, slots.count),
+        Item::insert().generated_identity(ItemIdentityValues {
+            code: slots.code,
+            count: slots.count,
+        }),
     )
     .await;
     let mut encoder = tx.encoder();
@@ -130,7 +124,7 @@ async fn add_payload(db: &Database<Catalog>, tx: &mut Transaction<Catalog>) {
     tx.submit(encoder.finish()).await.unwrap();
 }
 
-async fn items(db: &Database<Catalog>, code: &str) -> Vec<(i64, i32)> {
+async fn items(db: &Database<Catalog, impl db::AccessMode>, code: &str) -> Vec<(i64, i32)> {
     let slots = ParamLayout::<Option<String>>::new().slots();
     let select = prepare(
         db,
@@ -153,7 +147,7 @@ async fn items(db: &Database<Catalog>, code: &str) -> Vec<(i64, i32)> {
     results
 }
 
-async fn assert_payload(db: &Database<Catalog>, present: bool) {
+async fn assert_payload(db: &Database<Catalog, impl db::AccessMode>, present: bool) {
     let select = prepare(
         db,
         Payload::select((
@@ -218,7 +212,11 @@ fn evidence(path: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
 fn child(root: &Path, fault: Option<&str>) -> RequestId {
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", "durability::persistent_child", "--ignored"])
+        .args([
+            "--exact",
+            "engine_tests::durability::persistent_child",
+            "--ignored",
+        ])
         .env("VITREON_TEST_ROOT", root)
         .env_remove("VITREON_TEST_FAULT");
     if let Some(fault) = fault {
@@ -330,7 +328,7 @@ fn acknowledged_commit_recovers_typed_rows_indexes_schema_and_status_after_resta
         assert!(matches!(
             tx.submit(encoder.finish()).await,
             Err(db::SubmitError::Aborted(
-                db::ExecutionError::UniqueViolation("item_code")
+                db::ExecutionError::UniqueViolation("Item(code)")
             ))
         ));
         let mut tx = db.begin().await.unwrap();
@@ -340,7 +338,7 @@ fn acknowledged_commit_recovers_typed_rows_indexes_schema_and_status_after_resta
         assert!(matches!(
             tx.submit(encoder.finish()).await,
             Err(db::SubmitError::Aborted(
-                db::ExecutionError::CheckViolation("positive_count")
+                db::ExecutionError::CheckViolation("Item(count) gt(0)")
             ))
         ));
         let mut tx = db.begin().await.unwrap();
@@ -511,7 +509,11 @@ fn changes_to_published_rows_or_receipts_stop_existing_handles_and_preserve_evid
     }
 }
 
-async fn assert_corruption(db: &Database<Catalog>, request: RequestId, receipt: bool) {
+async fn assert_corruption(
+    db: &Database<Catalog, impl db::AccessMode>,
+    request: RequestId,
+    receipt: bool,
+) {
     if receipt {
         assert!(matches!(
             db.request_status(request).await,
@@ -546,8 +548,8 @@ fn a_stream_keeps_its_authenticated_snapshot_across_two_slot_reuses() {
         let target = Target::path(&path);
         seed(&target).await;
         let db = Database::<Catalog>::open(&target).await.unwrap();
-        let select = prepare::<(), _>(&db, Item::select(Item::count)).await;
-        let update = prepare::<i32, _>(
+        let select = prepare::<(), _, _>(&db, Item::select(Item::count)).await;
+        let update = prepare::<i32, _, _>(
             &db,
             Item::update().set(Item::count, ParamLayout::<i32>::new().slots()),
         )
@@ -589,7 +591,7 @@ fn a_batch_that_discovers_a_storage_failure_returns_the_original_error() {
         add_item(&db, &mut tx, "damaged-item", 3).await;
         tx.commit().await.unwrap();
 
-        let select = prepare::<(), _>(&db, Item::select(Item::count)).await;
+        let select = prepare::<(), _, _>(&db, Item::select(Item::count)).await;
         let mut read = db.begin().await.unwrap();
         let mut encoder = read.encoder();
         let options = db::StreamOptions::new(std::num::NonZeroUsize::new(2).unwrap(), 5);
@@ -626,7 +628,7 @@ fn the_locking_transaction_reports_the_corruption_it_discovered() {
         let target = Target::path(&path);
         seed(&target).await;
         let db = Database::<Catalog>::open(&target).await.unwrap();
-        let lock = prepare::<(), _>(&db, Item::select(Item::id).for_update()).await;
+        let lock = prepare::<(), _, _>(&db, Item::select(Item::id).for_update()).await;
         let mut tx = db.begin().await.unwrap();
         let mut encoder = tx.encoder();
         encoder.read(lock.bind(()).unwrap()).unwrap();
@@ -658,7 +660,7 @@ fn a_damaged_prior_snapshot_survives_reopen_and_the_next_write() {
         let target = Target::path(&path);
         seed(&target).await;
         let db = Database::<Catalog>::open(&target).await.unwrap();
-        let select = prepare::<(), _>(&db, Item::select(Item::count)).await;
+        let select = prepare::<(), _, _>(&db, Item::select(Item::count)).await;
         let mut read = db.begin().await.unwrap();
         let mut encoder = read.encoder();
         let ticket = encoder
@@ -730,7 +732,7 @@ fn an_abandoned_generated_identity_remains_consumed_after_reopen() {
         let mut tx = db.begin().await.unwrap();
         let request = tx.request_id().unwrap();
         add_item(&db, &mut tx, "abandoned", 3).await;
-        let select = prepare::<(), _>(
+        let select = prepare::<(), _, _>(
             &db,
             Item::select(Item::id).filter(Item::code.eq(Some(String::from("abandoned")))),
         )
@@ -867,8 +869,8 @@ fn a_storage_stop_wakes_pending_row_lock_waiters() {
         let target = Target::path(&path);
         let request = seed(&target).await;
         let db = Database::<Catalog>::open(&target).await.unwrap();
-        let lock = prepare::<(), _>(&db, Item::select(Item::id).for_update()).await;
-        let update = prepare::<(), _>(&db, Item::update().set(Item::count, 5)).await;
+        let lock = prepare::<(), _, _>(&db, Item::select(Item::id).for_update()).await;
+        let update = prepare::<(), _, _>(&db, Item::update().set(Item::count, 5)).await;
         let mut holder = db.begin().await.unwrap();
         let mut encoder = holder.encoder();
         encoder.read(lock.bind(()).unwrap()).unwrap();

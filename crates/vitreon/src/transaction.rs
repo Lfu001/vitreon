@@ -10,14 +10,21 @@ use std::{
 };
 
 use crate::{
-    AbortCause, BatchedError, Bound, CommitError, EncodedParams, EncodedScalar, ExecutionError,
-    Params, Predicate, Prepared, ReadError, ReadOperation, RecordError, RequestId, ScalarValue,
-    StreamError, StreamOptions, SubmitError, TicketError, WriteOperation,
+    AbortCause, AccessMode, BatchedError, Bound, CommitError, EncodedParams, EncodedScalar,
+    ExecutionError, Params, Predicate, Prepared, ReadError, ReadOperation, RecordError, RequestId,
+    ScalarValue, StreamError, StreamOptions, SubmitError, TicketError, WriteOperation,
     concurrency::{Lease, Owner, RowId},
     database::{Admission, Data, Store},
     persistent::RequestLease,
     schema::Invariant,
     stream::{Cursor, ScanWork},
+};
+
+mod scoped;
+
+pub use scoped::{
+    CommandError, Commands, Committed, Completion, NamedOutputs, PendingWrites,
+    ScopedBatchedReadTicket, ScopedReadTicket, Submitted, TransactionError, Tx,
 };
 
 /// The maximum number of automatic retries for a transaction.
@@ -49,7 +56,7 @@ impl Default for RetryPolicy {
 /// Until a readback succeeds, a conflicting attempt can be discarded and the
 /// submitted commands rerun against a fresh snapshot. Readback gives the
 /// application control of any subsequent retry.
-pub struct Transaction<S> {
+pub(crate) struct Transaction<S> {
     store: Arc<Store>,
     base: Arc<Data>,
     context: Arc<RecordContext>,
@@ -99,12 +106,12 @@ impl<S> Transaction<S> {
     /// A transaction begun on a read-write persistent handle has an ID.
     /// Commits that submit writes publish a completion record. Transactions
     /// with only reads finish without publishing one.
-    pub fn request_id(&self) -> Option<RequestId> {
+    pub(crate) fn request_id(&self) -> Option<RequestId> {
         self.request.as_ref().map(|request| request.id)
     }
 
     /// Start recording operations for this transaction. Only submission executes them.
-    pub fn encoder(&self) -> CommandEncoder<S> {
+    pub(crate) fn encoder(&self) -> CommandEncoder<S> {
         CommandEncoder {
             context: self.context.clone(),
             recorded: Vec::new(),
@@ -131,7 +138,8 @@ impl<S> Transaction<S> {
     /// before executing commands.
     /// [`submit_batched`](Self::submit_batched) reports batched work limits
     /// and stream cancellation directly.
-    pub async fn submit(&mut self, buffer: CommandBuffer) -> Result<(), SubmitError> {
+    #[cfg(test)]
+    pub(crate) async fn submit(&mut self, buffer: CommandBuffer) -> Result<(), SubmitError> {
         self.submit_batched(buffer)
             .await
             .map_err(|error| match error {
@@ -145,7 +153,10 @@ impl<S> Transaction<S> {
     ///
     /// Accepts ordinary commands and batched reads in the same buffer.
     /// See [`submit`](Self::submit) for order and locking guarantees.
-    pub async fn submit_batched(&mut self, buffer: CommandBuffer) -> Result<(), BatchedError> {
+    pub(crate) async fn submit_batched(
+        &mut self,
+        buffer: CommandBuffer,
+    ) -> Result<(), BatchedError> {
         if !Arc::ptr_eq(&self.context, &buffer.context) {
             return Err(SubmitError::WrongTransaction.into());
         }
@@ -215,7 +226,7 @@ impl<S> Transaction<S> {
     /// sequence. If a later conflict prevents commit, begin a fresh transaction
     /// and repeat the read and any application decisions that depended on it.
     /// A rejected ticket returns [ReadError::Ticket] without disabling replay.
-    pub async fn readback<R: Send + Sync + 'static>(
+    pub(crate) async fn readback<R: Send + Sync + 'static>(
         &mut self,
         ticket: ReadTicket<R>,
     ) -> Result<Rows<'_, R>, ReadError> {
@@ -241,7 +252,7 @@ impl<S> Transaction<S> {
     /// stream before observing its end aborts the transaction. Even after
     /// the last nonempty batch, fetch again until [BatchedRows::try_next_batch]
     /// returns `Ok(None)`. See [crate::Database::backup] for a complete example.
-    pub async fn readback_batched<R: Send + Sync + 'static>(
+    pub(crate) async fn readback_batched<R: Send + Sync + 'static>(
         &mut self,
         ticket: BatchedReadTicket<R>,
     ) -> Result<BatchedRows<'_, R>, BatchedError> {
@@ -302,7 +313,8 @@ impl<S> Transaction<S> {
     ///
     /// [`commit_batched`](Self::commit_batched) reports batched work limits
     /// and stream cancellation directly.
-    pub async fn commit(self) -> Result<Committed, CommitError> {
+    #[cfg(test)]
+    pub(crate) async fn commit(self) -> Result<ManualCommit, CommitError> {
         self.commit_batched().await.map_err(|error| match error {
             BatchedError::Commit(error) => error,
             BatchedError::Stream(error) => {
@@ -316,7 +328,7 @@ impl<S> Transaction<S> {
     ///
     /// A submitted batched read is checked before publication, even when it
     /// was never opened. See [`commit`](Self::commit) for retry guarantees.
-    pub async fn commit_batched(mut self) -> Result<Committed, BatchedError> {
+    pub(crate) async fn commit_batched(mut self) -> Result<ManualCommit, BatchedError> {
         self.verify().map_err(TransactionAbort::commit_error)?;
         let lease = self.take_lease().map_err(TransactionAbort::commit_error)?;
         loop {
@@ -349,7 +361,7 @@ impl<S> Transaction<S> {
                             .into(),
                         );
                     }
-                    return Ok(Committed {
+                    return Ok(ManualCommit {
                         context: self.context,
                         writes: Mutex::new(self.attempt.writes),
                     });
@@ -672,7 +684,7 @@ struct RecordContext {
 }
 
 /// Records prepared operations without accessing the database.
-pub struct CommandEncoder<S> {
+pub(crate) struct CommandEncoder<S> {
     context: Arc<RecordContext>,
     recorded: Vec<Command>,
     schema: Invariant<S>,
@@ -681,24 +693,7 @@ pub struct CommandEncoder<S> {
 impl<S> CommandEncoder<S> {
     /// Record a bound read and return the ticket for its rows.
     ///
-    /// See [crate::Database] for an example using a projection. Use
-    /// [Self::write] for an insert. It produces a committed output, so
-    /// Rust rejects the following attempt to read rows from it.
-    ///
-    /// ```compile_fail,E0277
-    /// use vitreon::{Bound, CommandEncoder, Insert};
-    ///
-    /// #[derive(vitreon::Table, vitreon::Params)]
-    /// struct Item {
-    ///     #[vitreon(primary_key)]
-    ///     id: i64,
-    /// }
-    ///
-    /// fn record(encoder: &mut CommandEncoder<()>, insert: Bound<(), Item, Insert<Item>>) {
-    ///     encoder.read(insert);
-    /// }
-    /// ```
-    pub fn read<P: Params, O: ReadOperation>(
+    pub(crate) fn read<P: Params, O: ReadOperation>(
         &mut self,
         bound: Bound<S, P, O>,
     ) -> Result<ReadTicket<O::Row>, RecordError> {
@@ -718,7 +713,7 @@ impl<S> CommandEncoder<S> {
     /// Dropping an opened batched stream before observing its normal end
     /// aborts the transaction. Use [`Transaction::readback_batched`] to open
     /// the stream and confirm its completion before committing.
-    pub fn read_batched<P: Params, O: ReadOperation>(
+    pub(crate) fn read_batched<P: Params, O: ReadOperation>(
         &mut self,
         bound: Bound<S, P, O>,
         options: StreamOptions,
@@ -732,7 +727,7 @@ impl<S> CommandEncoder<S> {
         bound: Bound<S, P, O>,
         options: Option<StreamOptions>,
     ) -> Result<ReadTicket<O::Row>, RecordError> {
-        let locks_rows = bound.operation.locks_rows();
+        let locks_rows = !O::Access::READ_ONLY;
         if locks_rows {
             self.check_write(&bound.database)?;
         } else {
@@ -775,11 +770,11 @@ impl<S> CommandEncoder<S> {
     /// Record a bound write and return the ticket for its committed output.
     ///
     /// The command remains recorded if its ticket is discarded.
-    /// Resolve a retained ticket with [Committed::output]. Ordinary inserts,
+    /// Resolve a retained ticket with [ManualCommit::output]. Ordinary inserts,
     /// upserts, updates and deletes return a `u64` row count. Updates count
     /// matched rows. An [identity insert](crate::IdentityInsert) returns
     /// the generated `i64` key.
-    pub fn write<P: Params, O: WriteOperation>(
+    pub(crate) fn write<P: Params, O: WriteOperation>(
         &mut self,
         bound: Bound<S, P, O>,
     ) -> Result<WriteTicket<O::Output>, RecordError> {
@@ -805,7 +800,7 @@ impl<S> CommandEncoder<S> {
     /// the write and return `None`. An execution error in the query aborts the
     /// transaction. Both operations must be prepared on the same database as
     /// the transaction.
-    pub fn write_if<P, O, Q, R>(
+    pub(crate) fn write_if<P, O, Q, R>(
         &mut self,
         condition: Bound<S, Q, R>,
         bound: Bound<S, P, O>,
@@ -851,7 +846,7 @@ impl<S> CommandEncoder<S> {
     /// [`ExecutionError::WriteSourceCardinality`]. A single NULL row supplies a
     /// NULL value to the write. A locking query completes its wait before the
     /// write runs. Both operations must belong to this database.
-    pub fn write_from<P, R, O>(
+    pub(crate) fn write_from<P, R, O>(
         &mut self,
         source: Bound<S, P, R>,
         write: &Prepared<S, R::Row, O>,
@@ -890,7 +885,7 @@ impl<S> CommandEncoder<S> {
     }
 
     /// Close the encoder and return its recorded commands.
-    pub fn finish(self) -> CommandBuffer {
+    pub(crate) fn finish(self) -> CommandBuffer {
         CommandBuffer {
             context: self.context,
             recorded: self.recorded,
@@ -938,7 +933,7 @@ impl<S> CommandEncoder<S> {
 }
 
 /// A one-use buffer to submit to the transaction that recorded it.
-pub struct CommandBuffer {
+pub(crate) struct CommandBuffer {
     context: Arc<RecordContext>,
     recorded: Vec<Command>,
 }
@@ -1034,19 +1029,19 @@ struct Ticket {
 }
 
 /// A reference to one recorded read operation and the type of row it returns.
-pub struct ReadTicket<R> {
+pub(crate) struct ReadTicket<R> {
     ticket: Ticket,
     row: Invariant<R>,
 }
 
 /// A reference to one recorded batched read and the type of row it returns.
-pub struct BatchedReadTicket<R> {
+pub(crate) struct BatchedReadTicket<R> {
     read: ReadTicket<R>,
     options: StreamOptions,
 }
 
 /// A reference to one recorded write operation and the type it outputs.
-pub struct WriteTicket<O> {
+pub(crate) struct WriteTicket<O> {
     ticket: Ticket,
     output: Invariant<O>,
 }
@@ -1279,17 +1274,23 @@ impl<R> Drop for BatchedRows<'_, R> {
 }
 
 /// A successfully committed transaction and its write outputs.
-pub struct Committed {
+pub(crate) struct ManualCommit {
     context: Arc<RecordContext>,
     writes: Mutex<Results>,
 }
 
-impl Committed {
+impl ManualCommit {
+    fn take_output<O: Send + Sync + 'static>(&mut self, ticket: WriteTicket<O>) -> O {
+        resolve(&self.context, ticket.ticket, self.writes.get_mut().unwrap())
+            .expect("the scoped selection contains only successfully submitted commands")
+    }
+
     /// Retrieve the output of a write in this transaction.
     ///
     /// Lookup errors only describe the supplied ticket. The transaction has
     /// already committed and its writes remain applied.
-    pub fn output<O: Send + Sync + 'static>(
+    #[cfg(test)]
+    pub(crate) fn output<O: Send + Sync + 'static>(
         &self,
         ticket: WriteTicket<O>,
     ) -> Result<O, TicketError> {

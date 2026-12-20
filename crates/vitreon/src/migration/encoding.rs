@@ -4,9 +4,10 @@ use crate::persistent::{ConstraintDefinition, ConstraintKind};
 
 use super::LogicalTable;
 
-// Version 1 uses distinct length-prefixed domains, one-byte tags, little-endian
-// integers, and length-prefixed UTF-8 strings and counts. Tables, columns, and
-// constraints are name-sorted. Keys and the operation list retain their order.
+// The encoding uses distinct length-prefixed domains, one-byte tags, little-endian
+// integers, and length-prefixed UTF-8 strings and counts. Tables and columns
+// are name-sorted. Constraints use their canonical identities and foreign keys
+// retain the order of paired columns. Operations retain their recorded order.
 pub(crate) struct Encoding(pub(super) Vec<u8>);
 
 impl Encoding {
@@ -56,7 +57,6 @@ impl Encoding {
     pub(super) fn constraints(&mut self, values: &[ConstraintDefinition]) {
         self.u64(values.len() as u64);
         for constraint in values {
-            self.string(&constraint.name);
             self.string(&constraint.table);
             self.strings(&constraint.columns);
             match &constraint.kind {

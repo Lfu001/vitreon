@@ -104,7 +104,7 @@ async fn insert(database: &Database<InventoryV1>, id: i64, amount: i64) -> db::R
     request
 }
 
-async fn amounts(database: &Database<InventoryV1>) -> Vec<i64> {
+async fn amounts(database: &Database<InventoryV1, impl db::AccessMode>) -> Vec<i64> {
     let prepared = database
         .prepare(&Pipeline::new(PipelineDescriptor {
             operation: ItemV1::select(ItemV1::amount).order_by(ItemV1::id.asc()),
@@ -333,9 +333,9 @@ async fn generate(
     let params = ParamLayout::<i64>::new();
     let prepared = database
         .prepare(&Pipeline::new(PipelineDescriptor {
-            operation: ItemV1::insert()
-                .generated_identity(ItemV1::id)
-                .value(ItemV1::amount, params.slots()),
+            operation: ItemV1::insert().generated_identity(ItemV1IdentityValues {
+                amount: params.slots(),
+            }),
             params,
         }))
         .await
@@ -666,7 +666,6 @@ fn interrupted_format_upgrade_recovers_one_format_and_can_be_retried() {
                 StorageFormat::V2 => {
                     assert!(matches!(result, Err(FormatUpgradeError::OutcomeUnknown(_))))
                 }
-                _ => unreachable!(),
             }
             let database = Database::<InventoryV1>::open(&target).await.unwrap();
             assert_eq!(database.storage_format(), Some(expected));
@@ -883,7 +882,11 @@ fn managed_restore_checks_placement_before_creating_directories() {
             root.path().join("user-data")
         };
         let child = Command::new(env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "backup::managed_restore_child"])
+            .args([
+                "--ignored",
+                "--exact",
+                "engine_tests::backup::managed_restore_child",
+            ])
             .env("VITREON_RESTORE_TEST_ROOT", root.path())
             .env("VITREON_RESTORE_TEST_CASE", case)
             .env("HOME", &data_base)

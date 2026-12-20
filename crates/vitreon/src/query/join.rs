@@ -1,8 +1,12 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
-    Column, EvalRow, Expr, Predicate, Query, ScalarValue, Table, migration::Encoding,
-    schema::Invariant, stream::Cursor,
+    Column, EvalRow, Expr, Predicate, Query, ScalarValue, Table,
+    input::{Combined, InputLayout, MergeLayout},
+    membership::JoinedSources,
+    migration::Encoding,
+    schema::Invariant,
+    stream::Cursor,
 };
 
 /// A row of an inner join. Both input sides are present.
@@ -60,7 +64,9 @@ impl<L: Table, R: 'static> JoinRow<Present<L>, R> {
 
 impl<L: 'static, R: 'static> JoinRow<Present<L>, R> {
     /// Evaluate an expression against the left input.
-    pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, V> {
+    pub fn left_expr<V: ScalarValue, P: InputLayout>(
+        expression: Expr<L, V, P>,
+    ) -> Expr<Self, V, P> {
         let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             (expression.evaluate)(&row.get::<Self>().left.0, params)
@@ -78,7 +84,9 @@ impl<L: Table, R: 'static> JoinRow<Optional<L>, R> {
 
 impl<L: 'static, R: 'static> JoinRow<Optional<L>, R> {
     /// Evaluate against the left input when present, returning NULL otherwise.
-    pub fn left_expr<V: ScalarValue>(expression: Expr<L, V>) -> Expr<Self, Option<V::Value>> {
+    pub fn left_expr<V: ScalarValue, P: InputLayout>(
+        expression: Expr<L, V, P>,
+    ) -> Expr<Self, Option<V::Value>, P> {
         let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             row.get::<Self>()
@@ -102,7 +110,9 @@ impl<L: 'static, R: Table> JoinRow<L, Present<R>> {
 
 impl<L: 'static, R: 'static> JoinRow<L, Present<R>> {
     /// Evaluate an expression against the right input.
-    pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, V> {
+    pub fn right_expr<V: ScalarValue, P: InputLayout>(
+        expression: Expr<R, V, P>,
+    ) -> Expr<Self, V, P> {
         let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             (expression.evaluate)(&row.get::<Self>().right.0, params)
@@ -120,7 +130,9 @@ impl<L: 'static, R: Table> JoinRow<L, Optional<R>> {
 
 impl<L: 'static, R: 'static> JoinRow<L, Optional<R>> {
     /// Evaluate against the right input when present, returning NULL otherwise.
-    pub fn right_expr<V: ScalarValue>(expression: Expr<R, V>) -> Expr<Self, Option<V::Value>> {
+    pub fn right_expr<V: ScalarValue, P: InputLayout>(
+        expression: Expr<R, V, P>,
+    ) -> Expr<Self, Option<V::Value>, P> {
         let fingerprints = [expression.fingerprints.clone()];
         Expr::new(expression.layouts, move |row, params| {
             row.get::<Self>()
@@ -135,19 +147,19 @@ impl<L: 'static, R: 'static> JoinRow<L, Optional<R>> {
     }
 }
 
-struct Join<L, R> {
-    left: Query<L>,
-    right: Query<R>,
+struct Join<L, R, Left, Right> {
+    left: Query<L, Left>,
+    right: Query<R, Right>,
     on: Expr<InnerJoin<L, R>, Option<bool>>,
 }
 
-impl<L: 'static, R: 'static> Join<L, R> {
-    fn query<A: Send + Sync + 'static, B: Send + Sync + 'static>(
+impl<L: 'static, R: 'static, Left: 'static, Right: 'static> Join<L, R, Left, Right> {
+    fn query<A: Send + Sync + 'static, B: Send + Sync + 'static, P: InputLayout>(
         self,
         matched: fn(EvalRow, EvalRow) -> JoinRow<A, B>,
         only_left: Option<fn(EvalRow) -> JoinRow<A, B>>,
         only_right: Option<fn(EvalRow) -> JoinRow<A, B>>,
-    ) -> Query<JoinRow<A, B>> {
+    ) -> Query<JoinRow<A, B>, JoinedSources<Left, Right>, P> {
         let tables = self
             .left
             .tables
@@ -258,17 +270,24 @@ enum Pair {
     Right(EvalRow),
 }
 
-impl<L: 'static> Query<L> {
+type JoinedQuery<Row, Left, Right, P, Q, On> =
+    Query<Row, JoinedSources<Left, Right>, Combined<Combined<P, Q>, On>>;
+
+impl<L: 'static, Left: 'static, P: InputLayout> Query<L, Left, P> {
     /// Join matching pairs. Only TRUE in the ON expression matches.
-    pub fn inner_join<R: 'static>(
+    pub fn inner_join<R: 'static, Right: 'static, Q: InputLayout, On: InputLayout>(
         self,
-        right: Query<R>,
-        on: Expr<InnerJoin<L, R>, impl Predicate>,
-    ) -> Query<InnerJoin<L, R>> {
+        right: Query<R, Right, Q>,
+        on: Expr<InnerJoin<L, R>, impl Predicate, On>,
+    ) -> JoinedQuery<InnerJoin<L, R>, Left, Right, P, Q, On>
+    where
+        P: MergeLayout<Q>,
+        Combined<P, Q>: MergeLayout<On>,
+    {
         Join {
-            left: self,
-            right,
-            on: on.predicate(),
+            left: self.with_layout(),
+            right: right.with_layout(),
+            on: on.predicate().erase_layout(),
         }
         .query(
             |left, right| JoinRow {
@@ -281,15 +300,19 @@ impl<L: 'static> Query<L> {
     }
 
     /// Join matching pairs and preserve unmatched rows from the left input.
-    pub fn left_join<R: 'static>(
+    pub fn left_join<R: 'static, Right: 'static, Q: InputLayout, On: InputLayout>(
         self,
-        right: Query<R>,
-        on: Expr<InnerJoin<L, R>, impl Predicate>,
-    ) -> Query<LeftJoin<L, R>> {
+        right: Query<R, Right, Q>,
+        on: Expr<InnerJoin<L, R>, impl Predicate, On>,
+    ) -> JoinedQuery<LeftJoin<L, R>, Left, Right, P, Q, On>
+    where
+        P: MergeLayout<Q>,
+        Combined<P, Q>: MergeLayout<On>,
+    {
         Join {
-            left: self,
-            right,
-            on: on.predicate(),
+            left: self.with_layout(),
+            right: right.with_layout(),
+            on: on.predicate().erase_layout(),
         }
         .query(
             |left, right| JoinRow {
@@ -305,15 +328,19 @@ impl<L: 'static> Query<L> {
     }
 
     /// Join matching pairs and preserve unmatched rows from the right input.
-    pub fn right_join<R: 'static>(
+    pub fn right_join<R: 'static, Right: 'static, Q: InputLayout, On: InputLayout>(
         self,
-        right: Query<R>,
-        on: Expr<InnerJoin<L, R>, impl Predicate>,
-    ) -> Query<RightJoin<L, R>> {
+        right: Query<R, Right, Q>,
+        on: Expr<InnerJoin<L, R>, impl Predicate, On>,
+    ) -> JoinedQuery<RightJoin<L, R>, Left, Right, P, Q, On>
+    where
+        P: MergeLayout<Q>,
+        Combined<P, Q>: MergeLayout<On>,
+    {
         Join {
-            left: self,
-            right,
-            on: on.predicate(),
+            left: self.with_layout(),
+            right: right.with_layout(),
+            on: on.predicate().erase_layout(),
         }
         .query(
             |left, right| JoinRow {
@@ -329,15 +356,19 @@ impl<L: 'static> Query<L> {
     }
 
     /// Join matching pairs and preserve unmatched rows from both inputs.
-    pub fn full_join<R: 'static>(
+    pub fn full_join<R: 'static, Right: 'static, Q: InputLayout, On: InputLayout>(
         self,
-        right: Query<R>,
-        on: Expr<InnerJoin<L, R>, impl Predicate>,
-    ) -> Query<FullJoin<L, R>> {
+        right: Query<R, Right, Q>,
+        on: Expr<InnerJoin<L, R>, impl Predicate, On>,
+    ) -> JoinedQuery<FullJoin<L, R>, Left, Right, P, Q, On>
+    where
+        P: MergeLayout<Q>,
+        Combined<P, Q>: MergeLayout<On>,
+    {
         Join {
-            left: self,
-            right,
-            on: on.predicate(),
+            left: self.with_layout(),
+            right: right.with_layout(),
+            on: on.predicate().erase_layout(),
         }
         .query(
             |left, right| JoinRow {

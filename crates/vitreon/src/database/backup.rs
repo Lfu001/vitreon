@@ -9,8 +9,8 @@ use std::{
 use vitreon_storage::{CopyLimits, TransferError};
 
 use crate::{
-    OpenError, Schema, SchemaPoint, StorageError, StorageFormat, Target, TargetError,
-    persistent::Persistent, target::Location,
+    AccessMode, OpenError, Schema, SchemaPoint, StorageError, StorageFormat, Target, TargetError,
+    persistent::Persistent,
 };
 
 use super::{Admin, Database, Store};
@@ -146,7 +146,7 @@ impl From<TransferError> for BackupError {
     }
 }
 
-impl<S: Schema> Database<S> {
+impl<S: Schema, A: AccessMode> Database<S, A> {
     /// Back up the active persistent publication through this database's owner.
     ///
     /// See [Admin::backup] for the durability and resource guarantees.
@@ -174,7 +174,7 @@ impl<S: Schema> Database<S> {
     }
 }
 
-impl Admin {
+impl<A: AccessMode> Admin<A> {
     /// Create a private physical archive at an unused path.
     ///
     /// The owner pins the authoritative images for data, schema, request
@@ -215,7 +215,9 @@ impl Admin {
         })
         .await
     }
+}
 
+impl Admin {
     /// Restore a physical archive to a new private persistent database.
     ///
     /// This verifies the archive and publishes the original storage format,
@@ -235,9 +237,6 @@ impl Admin {
         destination: &Target,
         options: BackupOptions,
     ) -> Result<BackupInfo, BackupError> {
-        if matches!(destination.0, Location::Temporary(_)) {
-            return Err(BackupError::Temporary);
-        }
         let path = destination.0.restore_path()?;
         let source = source.as_ref().to_owned();
         run_copy(move || Persistent::restore_backup(&source, &path, options.0)).await

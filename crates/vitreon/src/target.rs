@@ -1,9 +1,10 @@
 use std::{
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use crate::{StorageError, TargetError, database::Store};
+use crate::{PersistentStorage, StorageError, TargetError, TemporaryStorage, database::Store};
 
 /// The location and lifetime of an embedded database.
 ///
@@ -12,7 +13,7 @@ use crate::{StorageError, TargetError, database::Store};
 /// names and project IDs accept 1 to 64 lowercase ASCII letters, digits,
 /// hyphens or underscores, starting with a letter or digit.
 #[derive(Clone)]
-pub struct Target(pub(crate) Location);
+pub struct Target<P = PersistentStorage>(pub(crate) Location, PhantomData<P>);
 
 #[derive(Clone)]
 pub(crate) enum Location {
@@ -22,17 +23,19 @@ pub(crate) enum Location {
     Managed(managed::Target),
 }
 
-impl Target {
-    /// The default name in a project or user namespace.
-    pub const DEFAULT_NAME: &str = "main";
-
+impl Target<TemporaryStorage> {
     /// Create a fresh, independent target for a temporary database.
     ///
     /// The target and its clones refer to the same database once created. The
     /// data lives in this process while a target or database handle owns it.
     pub fn temporary() -> Self {
-        Self(Location::Temporary(Arc::new(Mutex::new(None))))
+        Self(Location::Temporary(Arc::new(Mutex::new(None))), PhantomData)
     }
+}
+
+impl Target {
+    /// The default name in a project or user namespace.
+    pub const DEFAULT_NAME: &str = "main";
 
     /// Use a persistent database directory at an explicit path.
     ///
@@ -48,7 +51,7 @@ impl Target {
     /// Broader group or other access can cause [StorageError::PermissionDenied].
     /// Standard [StorageError] formatting omits paths and OS error details.
     pub fn path(path: impl Into<PathBuf>) -> Self {
-        Self(Location::Path(path.into()))
+        Self(Location::Path(path.into()), PhantomData)
     }
 
     /// Select a named database in the nearest project above the working directory.
@@ -72,7 +75,7 @@ impl Target {
         validate_name(name)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return managed::Target::project(directory.as_ref(), name)
-            .map(|target| Self(Location::Managed(target)));
+            .map(|target| Self(Location::Managed(target), PhantomData));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = directory;
@@ -88,7 +91,8 @@ impl Target {
     pub fn global(name: &str) -> Result<Self, TargetError> {
         validate_name(name)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return managed::Target::global(name).map(|target| Self(Location::Managed(target)));
+        return managed::Target::global(name)
+            .map(|target| Self(Location::Managed(target), PhantomData));
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err(StorageError::UnsupportedPlatform.into())
     }

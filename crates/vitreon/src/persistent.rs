@@ -1,5 +1,6 @@
 use std::{
     any::{TypeId, type_name},
+    cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
     io,
     path::Path,
@@ -111,7 +112,7 @@ pub struct StoredTable {
 impl StoredTable {
     #[doc(hidden)]
     pub fn __new<T: Table>(name: &'static str) -> Option<Self> {
-        let mut columns = T::__persistent_columns()?;
+        let mut columns = crate::record::table_columns::<T>()?;
         for (index, column) in columns.iter_mut().enumerate() {
             column.disk_index = index;
         }
@@ -122,7 +123,9 @@ impl StoredTable {
                 .iter()
                 .map(|column| (column.name.to_owned(), column.scalar))
                 .collect(),
-            primary_key: T::__PRIMARY_KEY_POSITIONS.to_vec(),
+            primary_key: crate::record::primary_key_columns::<T>()
+                .map(|(index, _)| index)
+                .collect(),
         };
         Some(Self {
             id: TypeId::of::<T>(),
@@ -174,29 +177,100 @@ pub(crate) struct TableDefinition {
     primary_key: Vec<usize>,
 }
 
+pub(crate) fn duplicate_logical_name<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let mut names_seen = HashSet::new();
+    names
+        .into_iter()
+        .map(logical_name)
+        .find(|name| !names_seen.insert(*name))
+}
+
 impl TableDefinition {
-    pub(crate) fn logical(&self) -> LogicalTable {
-        LogicalTable {
+    fn validate_names(&self) -> Result<(), SchemaError> {
+        if let Some(column) =
+            duplicate_logical_name(self.columns.iter().map(|(name, _)| name.as_str()))
+        {
+            return Err(SchemaError::DuplicateColumnName {
+                table: logical_name(&self.name).to_owned(),
+                column: column.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn logical_key(&self) -> Vec<String> {
+        self.primary_key
+            .iter()
+            .map(|&position| logical_name(&self.columns[position].0).to_owned())
+            .collect()
+    }
+
+    pub(crate) fn logical(&self) -> Result<LogicalTable, SchemaError> {
+        self.validate_names()?;
+        Ok(LogicalTable {
             columns: self
                 .columns
                 .iter()
                 .map(|(name, ty)| (logical_name(name).to_owned(), *ty))
                 .collect(),
-            key: self
-                .primary_key
-                .iter()
-                .map(|&position| logical_name(&self.columns[position].0).to_owned())
-                .collect(),
-        }
+            key: self.logical_key(),
+        })
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ConstraintDefinition {
-    pub(crate) name: String,
     pub(crate) table: String,
     pub(crate) columns: Vec<String>,
     pub(crate) kind: ConstraintKind,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ConstraintIdentity<'a> {
+    Unique,
+    Foreign(&'a str, &'a [String]),
+    Check([u8; 32]),
+}
+
+impl ConstraintDefinition {
+    /// Give a foreign-key mapping a stable representation for schema history.
+    /// Reorder source and target together. A malformed mapping is left intact
+    /// so validation can reject it without losing unmatched columns.
+    pub(crate) fn canonicalize_foreign_pairs(&mut self) {
+        let ConstraintKind::Foreign {
+            columns: target, ..
+        } = &mut self.kind
+        else {
+            return;
+        };
+        if self.columns.len() != target.len() || self.columns.is_sorted() {
+            return;
+        }
+        let mut pairs: Vec<_> = std::mem::take(&mut self.columns)
+            .into_iter()
+            .zip(std::mem::take(target))
+            .collect();
+        pairs.sort_unstable();
+        (self.columns, *target) = pairs.into_iter().unzip();
+    }
+
+    fn identity(&self) -> (&str, &[String], ConstraintIdentity<'_>) {
+        let kind = match &self.kind {
+            ConstraintKind::Unique => ConstraintIdentity::Unique,
+            ConstraintKind::Foreign { table, columns } => {
+                ConstraintIdentity::Foreign(table, columns)
+            }
+            ConstraintKind::Check { fingerprint, .. } => ConstraintIdentity::Check(*fingerprint),
+        };
+        (&self.table, &self.columns, kind)
+    }
+
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
+        self.identity().cmp(&other.identity())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +295,17 @@ pub(crate) struct SchemaDefinition {
 }
 
 impl SchemaDefinition {
+    fn validate_names(&self) -> Result<(), SchemaError> {
+        if let Some(name) =
+            duplicate_logical_name(self.tables.iter().map(|table| table.name.as_str()))
+        {
+            return Err(SchemaError::DuplicateTableName(name.to_owned()));
+        }
+        self.tables
+            .iter()
+            .try_for_each(TableDefinition::validate_names)
+    }
+
     pub(crate) fn versioned(
         tables: &BTreeMap<String, LogicalTable>,
         constraints: &[ConstraintDefinition],
@@ -296,17 +381,13 @@ impl Layout {
         constraints: &Constraints,
         versioned: bool,
     ) -> Result<Self, SchemaError> {
-        S::__validate_columns()?;
         constraints.validate_schema::<S>()?;
-        let mut tables = S::__persistent_tables().ok_or(SchemaError::MissingPersistentLayout)?;
+        let mut tables = crate::membership::persistent_tables::<S>()
+            .ok_or(SchemaError::MissingPersistentLayout)?;
         if versioned {
             for table in &mut tables {
                 table.normalize_names();
             }
-        }
-        let mut seen = HashSet::with_capacity(tables.len());
-        if tables.iter().any(|table| !seen.insert(table.id)) {
-            return Err(SchemaError::DuplicatePersistentTable);
         }
         let definition = SchemaDefinition {
             name: type_name::<S>().to_owned(),
@@ -316,6 +397,7 @@ impl Layout {
                 .collect(),
             constraints: constraints.definitions(&tables, versioned)?,
         };
+        definition.validate_names()?;
         Ok(Self {
             tables,
             definition,
@@ -461,7 +543,9 @@ impl Catalog {
     fn decode(bytes: &[u8], reader: &SnapshotReader, mode: AccessMode) -> Result<Self, OpenError> {
         let corrupt = || StorageError::from(reader.corruption("invalid database catalog"));
         Self::check_format(bytes, mode, corrupt)?;
-        serde_json::from_slice(bytes).map_err(|_| corrupt().into())
+        let catalog: Self = serde_json::from_slice(bytes).map_err(|_| corrupt())?;
+        catalog.schema.validate_names().map_err(|_| corrupt())?;
+        Ok(catalog)
     }
 
     fn check_format(
@@ -657,7 +741,7 @@ impl Persistent {
         path: &Path,
         read_only: bool,
     ) -> Result<(Self, Data, Sequences), OpenError> {
-        let constraints = S::__constraints();
+        let constraints = crate::membership::constraints::<S>();
         let layout = Layout::new::<S>(&constraints)?;
         Self::open_layout(path, read_only, layout, constraints)
     }
@@ -1008,5 +1092,51 @@ impl From<vitreon_storage::StorageError> for OpenError {
             }
             error => Self::Storage(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_layout_names_are_checked_before_using_a_catalog() {
+        #[derive(crate::Table)]
+        struct First {
+            amount: i32,
+        }
+        #[derive(crate::Table)]
+        struct Second {
+            label: String,
+        }
+        #[derive(crate::Schema)]
+        #[allow(dead_code)]
+        struct Both {
+            first: First,
+            second: Second,
+        }
+
+        let mut definition =
+            Layout::unbound::<Both>(&crate::membership::constraints::<Both>(), false)
+                .unwrap()
+                .definition;
+        definition.tables[1].name = "r#first".to_owned();
+        assert_eq!(
+            definition.validate_names(),
+            Err(SchemaError::DuplicateTableName("first".to_owned()))
+        );
+
+        definition.tables[1].name = "second".to_owned();
+        let (_, scalar) = definition.tables[0].columns[0];
+        definition.tables[0]
+            .columns
+            .push(("r#amount".to_owned(), scalar));
+        assert_eq!(
+            definition.validate_names(),
+            Err(SchemaError::DuplicateColumnName {
+                table: "first".to_owned(),
+                column: "amount".to_owned()
+            })
+        );
     }
 }

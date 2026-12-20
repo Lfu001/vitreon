@@ -37,6 +37,12 @@ struct Step {
 pub(crate) struct CheckProgram(Vec<Step>);
 
 impl CheckProgram {
+    pub(crate) fn uses_parameters(&self) -> bool {
+        self.0
+            .iter()
+            .any(|step| matches!(step.argument, CheckArgument::Parameter(_)))
+    }
+
     pub(crate) fn column_types(&self) -> impl Iterator<Item = (&str, ScalarType)> {
         self.0.iter().filter_map(|step| match &step.argument {
             CheckArgument::Column(name) => Some((name.as_str(), step.scalar)),

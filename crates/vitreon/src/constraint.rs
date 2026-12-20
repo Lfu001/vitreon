@@ -1,16 +1,207 @@
-use std::{any::TypeId, collections::HashSet, hash::Hash};
+//! Constraint compilation is independent of database creation.
+//!
+//! ```compile_fail,E0277
+//! use vitreon::{Schema, Table};
+//!
+//! #[derive(Table)]
+//! struct Parent { #[vitreon(primary_key)] id: i64 }
+//! #[derive(Table)]
+//! struct Child { #[vitreon(references(Parent::id))] parent: i64 }
+//! #[derive(Schema)]
+//! struct MissingParent { children: Child }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! struct Parent { code: i64 }
+//! #[derive(Table)]
+//! struct Child { #[vitreon(references(Parent::code))] parent: i64 }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(unique(tenant, code))]
+//! struct Parent { tenant: i32, code: i64 }
+//! #[derive(Table)]
+//! struct Child { #[vitreon(references(Parent::code))] parent: i64 }
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! struct Parent {
+//!     #[vitreon(primary_key)] tenant: i64,
+//!     #[vitreon(primary_key)] id: i64,
+//! }
+//! type Alias = Parent;
+//! #[derive(Table)]
+//! #[vitreon(foreign_key((tenant, parent), (Parent::id, Alias::id)))]
+//! struct Child { tenant: i64, parent: i64 }
+//! ```
+//!
+//! ```compile_fail
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! struct Parent {
+//!     #[vitreon(primary_key)] tenant: i64,
+//!     #[vitreon(primary_key)] id: i64,
+//! }
+//! #[derive(Table)]
+//! #[vitreon(foreign_key((parent, parent), (Parent::tenant, Parent::id)))]
+//! struct Child { parent: i64 }
+//! ```
+//!
+//! ```compile_fail,E0271
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! struct Parent { #[vitreon(primary_key)] id: i64 }
+//! #[derive(Table)]
+//! struct Child { #[vitreon(references(Parent::id))] parent: i32 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! struct Parent { #[vitreon(primary_key)] id: i64 }
+//! type Alias = Parent;
+//! #[derive(Table)]
+//! struct Child {
+//!    #[vitreon(references(Parent::id), references(Alias::id))]
+//!    parent: i64,
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(unique(tenant, id), unique(id, tenant))]
+//! struct DuplicateKey { tenant: i64, id: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check(Self::id.ge(0)))]
+//! struct DuplicateCheck { #[vitreon(check(ge(0)))] id: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check((Self::score).ge(0_i64)))]
+//! struct DuplicateCheck { #[vitreon(check(ge(0_i64)))] score: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check(Self::r#score.ge((0xA_i64),)))]
+//! struct DuplicateCheck { #[vitreon(check(ge(10i64)))] score: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check(Self::score.ge(-(0x1_i64))))]
+//! struct DuplicateCheck { #[vitreon(check(ge(-1i64)))] score: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check(((Self::first + Self::second)).eq((3_i64))))]
+//! #[vitreon(check((Self::first + Self::second).eq(3_i64)))]
+//! struct DuplicateCheck { first: i64, second: i64 }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//!
+//! #[derive(Table)]
+//! #[vitreon(check(!(Self::score).is_null()))]
+//! struct DuplicateCheck { #[vitreon(check(is_not_null()))] score: Option<i64> }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//! type Score = i64;
+//! #[derive(Table)]
+//! #[vitreon(check(Self::score.ge(0_i64)))]
+//! struct DuplicateCheck { #[vitreon(check(ge(0)))] score: Score }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//! type Score = Option<i64>;
+//! #[derive(Table)]
+//! #[vitreon(check(Self::score.ge(Some(0_i64))))]
+//! struct DuplicateCheck { #[vitreon(check(ge(0)))] score: Score }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//! #[derive(Table)]
+//! #[vitreon(check(Self::label.ne(r"abc".to_string())))]
+//! struct DuplicateCheck { #[vitreon(check(ne("abc".to_owned())))] label: String }
+//! ```
+//!
+//! ```compile_fail,E0119
+//! use vitreon::Table;
+//! #[derive(Table)]
+//! #[vitreon(check(Self::left.eq(Self::right)))]
+//! #[vitreon(check(Self::left.eq(Self::right.nullable())))]
+//! struct DuplicateCheck { left: Option<i64>, right: i64 }
+//! ```
+//!
+//! ```compile_fail
+//! use vitreon::{Params, Table};
+//!
+//! #[derive(Params)]
+//! struct Limit { min: i64 }
+//! #[derive(Table)]
+//! #[vitreon(check(Self::score.ge(Limit::layout().slots().min + 1_i64)))]
+//! struct BadCheck { score: i64 }
+//! ```
+
+use std::{any::TypeId, collections::HashSet, hash::Hash, marker::PhantomData};
+
+pub mod check;
+mod declaration;
+mod key_set;
+pub(crate) use declaration::table_constraint_scope;
+pub use declaration::{
+    ConstraintColumn, ConstraintName, ForeignDefinition, ForeignIdentity, ForeignKey,
+    ForeignMember, ForeignTargets, UniqueKey, UniqueKeys,
+};
+pub use key_set::{Absent as ForeignAbsent, Present as ForeignPresent};
 
 use crate::{
-    Column, EncodedParams, EvalRow, ExecutionError, Expr, Predicate, ScalarValue, Schema,
-    SchemaError, Table,
+    Column, EncodedParams, EncodedRow, EvalRow, ExecutionError, Expr, Predicate, ScalarValue,
+    Schema, SchemaError, Table,
     database::Data,
     expression::{CheckProgram, Fingerprints},
     persistent::{ConstraintDefinition, ConstraintKind, StoredTable},
-    schema::logical_name,
+    record::{FieldAt, FieldToken, Position},
+    schema::{Invariant, logical_name},
 };
 
 mod sealed {
     pub trait Key<T> {}
+    pub trait PositionedKey<T> {}
 }
 
 /// A column or tuple of columns that can declare or reference a relational key.
@@ -35,12 +226,70 @@ impl<T: Table, V: ScalarValue> Key<T> for Column<T, V> {
     type Values = V::Value;
 
     fn __columns(&self) -> Vec<&'static str> {
-        vec![self.name]
+        vec![self.name()]
     }
 
     fn __values(&self, row: &EvalRow) -> Option<Self::Values> {
         self.get(row.get()).__as_value().cloned()
     }
+}
+
+/// A column reference that retains its checked field position for constraint
+/// declarations. The normal query column type can erase this position.
+#[doc(hidden)]
+pub struct PositionedColumn<T, V, I = ()> {
+    column: Column<T, V>,
+    position: Invariant<I>,
+}
+
+impl<T: Table, V: ScalarValue> PositionedColumn<T, V> {
+    #[doc(hidden)]
+    pub const fn __field<I>(
+        field: &<T::__Fields as Position<I>>::Field,
+    ) -> PositionedColumn<T, V, I>
+    where
+        T::__Fields: Position<I, Field: FieldToken<Value = V>>,
+    {
+        PositionedColumn {
+            column: Column::__field::<I>(field),
+            position: PhantomData,
+        }
+    }
+}
+
+impl<T, I, V> sealed::Key<T> for PositionedColumn<T, V, I> {}
+
+impl<T: Table, I: 'static, V: ScalarValue> Key<T> for PositionedColumn<T, V, I> {
+    type Values = V::Value;
+
+    fn __columns(&self) -> Vec<&'static str> {
+        self.column.__columns()
+    }
+
+    fn __values(&self, row: &EvalRow) -> Option<Self::Values> {
+        self.column.__values(row)
+    }
+}
+
+/// A single column or tuple with statically known column positions.
+pub trait PositionedKey<T: Table>: Key<T> + sealed::PositionedKey<T> {
+    type Positions: key_set::Positions;
+}
+
+impl<T, I, V> sealed::PositionedKey<T> for PositionedColumn<T, V, I> {}
+
+impl<T: Table, I: 'static, V: ScalarValue> PositionedKey<T> for PositionedColumn<T, V, I>
+where
+    T::__Fields: FieldAt<I, V>,
+{
+    type Positions = (I, ());
+}
+
+macro_rules! key_positions {
+    ($head:ident) => { $head::Positions };
+    ($head:ident, $($tail:ident),+) => {
+        <$head::Positions as key_set::Positions>::Append<key_positions!($($tail),+)>
+    };
 }
 
 macro_rules! tuple_key {
@@ -60,6 +309,13 @@ macro_rules! tuple_key {
                 Some(($(self.$index.__values(row)?,)+))
             }
         }
+
+        impl<T: Table, $($key: PositionedKey<T>),+> sealed::PositionedKey<T> for ($($key,)+) {}
+        impl<T: Table, $($key: PositionedKey<T>),+> PositionedKey<T> for ($($key,)+)
+        where key_positions!($($key),+): key_set::Positions,
+        {
+            type Positions = key_positions!($($key),+);
+        }
     };
 }
 
@@ -78,26 +334,25 @@ tuple_key!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7, I: 8, J: 9, K: 10, L:
 struct Columns {
     table: TypeId,
     names: Vec<&'static str>,
-    ordered: Vec<&'static str>,
 }
 
 impl Columns {
-    fn new<T: Table>(mut names: Vec<&'static str>) -> Self {
-        let ordered = names.clone();
-        names.sort_unstable();
+    fn new<T: Table>(names: Vec<&'static str>) -> Self {
         Self {
             table: TypeId::of::<T>(),
             names,
-            ordered,
         }
     }
 
     fn same_key(&self, other: &Self) -> bool {
-        self.table == other.table && self.names == other.names
+        self.table == other.table
+            && self.names.len() == other.names.len()
+            && self.names.iter().all(|name| other.names.contains(name))
     }
 
-    fn has_duplicate(&self) -> bool {
-        self.names.windows(2).any(|pair| pair[0] == pair[1])
+    fn valid_key(&self) -> bool {
+        !self.names.is_empty()
+            && self.names.iter().collect::<HashSet<_>>().len() == self.names.len()
     }
 }
 
@@ -122,45 +377,15 @@ enum Kind {
     },
 }
 
-/// Typed UNIQUE, foreign-key, and CHECK declarations for a schema.
-///
-/// Pass a function that returns this registry to
-/// `#[vitreon(constraints = function)]` on a derived [`Schema`]. Ordinary
-/// primary keys are declared on the table fields. Every mutation validates
-/// affected constraints on its complete candidate set.
 #[derive(Default)]
 pub struct Constraints(Vec<Constraint>);
 
 impl Constraints {
-    /// Start with no additional constraints.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Require that fully non-null keys occur at most once.
-    pub fn unique<T: Table>(mut self, name: &'static str, key: impl Key<T>) -> Self {
-        self.0.push(Constraint {
-            name,
-            local: Columns::new::<T>(key.__columns()),
-            kind: Kind::Unique,
-            validate: Box::new(move |data| {
-                let mut keys = HashSet::new();
-                for value in data.rows::<T>()?.iter().filter_map(|row| key.__values(row)) {
-                    if !keys.insert(value) {
-                        return Err(ExecutionError::UniqueViolation(name));
-                    }
-                }
-                Ok(())
-            }),
-        });
-        self
-    }
-
-    /// Reference a primary or unique key with the same non-null component types.
-    ///
-    /// MATCH SIMPLE permits a referencing key with any NULL component.
-    /// Updates and deletes that leave a dangling reference fail.
-    pub fn foreign_key<T, U, K, Target>(mut self, name: &'static str, from: K, to: Target) -> Self
+    fn register_foreign<T, U, K, Target>(&mut self, name: &'static str, from: K, to: Target)
     where
         T: Table,
         U: Table,
@@ -168,7 +393,10 @@ impl Constraints {
         Target: Key<U, Values = K::Values>,
     {
         let target = Columns::new::<U>(to.__columns());
-        let primary = target.same_key(&Columns::new::<U>(U::__primary_key_columns().to_vec()));
+        let columns = crate::record::primary_key_columns::<U>()
+            .map(|(_, name)| name())
+            .collect();
+        let primary = target.same_key(&Columns::new::<U>(columns));
         self.0.push(Constraint {
             name,
             local: Columns::new::<T>(from.__columns()),
@@ -191,17 +419,35 @@ impl Constraints {
                 Ok(())
             }),
         });
-        self
     }
 
-    /// Require a row predicate to evaluate to TRUE or UNKNOWN.
-    ///
-    /// A schema predicate uses columns and literals and has no bound parameters.
-    pub fn check<T: Table>(
-        mut self,
+    fn register_unique<T: Table>(
+        &mut self,
         name: &'static str,
-        condition: Expr<T, impl Predicate>,
-    ) -> Self {
+        columns: Vec<(usize, &'static str)>,
+    ) {
+        self.0.push(Constraint {
+            name,
+            local: Columns::new::<T>(columns.iter().map(|(_, name)| *name).collect()),
+            kind: Kind::Unique,
+            validate: Box::new(move |data| {
+                let mut keys = HashSet::new();
+                let rows = data.rows::<T>()?;
+                for row in rows.iter() {
+                    let values = row.get::<EncodedRow>();
+                    let key = columns.iter().map(|&(index, _)| &values[index]);
+                    if key.clone().all(|value| !value.is_null())
+                        && !keys.insert(key.collect::<Vec<_>>())
+                    {
+                        return Err(ExecutionError::UniqueViolation(name));
+                    }
+                }
+                Ok(())
+            }),
+        });
+    }
+
+    fn register_check<T: Table>(&mut self, name: &'static str, condition: Expr<T, impl Predicate>) {
         self.0.push(Constraint {
             name,
             local: Columns::new::<T>(condition.check_columns.clone()),
@@ -219,28 +465,37 @@ impl Constraints {
                 Ok(())
             }),
         });
-        self
     }
+}
 
+impl Constraints {
     pub(crate) fn validate_schema<S: Schema>(&self) -> Result<(), SchemaError> {
-        let mut names = HashSet::new();
+        if !crate::membership::unique_tables::<S>() {
+            return Err(SchemaError::DuplicateTable);
+        }
+        let mut keys = HashSet::new();
+        let mut checks = HashSet::new();
         for constraint in &self.0 {
             let name = constraint.name;
-            if !names.insert(name) {
-                return Err(SchemaError::DuplicateConstraint(name));
-            }
-            if !S::__table_ids().contains(&constraint.local.table) {
+            if !crate::membership::contains_table::<S>(constraint.local.table) {
                 return Err(SchemaError::ConstraintTableMissing(name));
             }
-            if constraint.local.has_duplicate() {
-                return Err(SchemaError::RepeatedKeyColumn(name));
-            }
             match &constraint.kind {
+                Kind::Unique => {
+                    if !constraint.local.valid_key() {
+                        return Err(SchemaError::RepeatedKeyColumn(name));
+                    }
+                    let mut columns = constraint.local.names.clone();
+                    columns.sort_unstable();
+                    if !keys.insert((constraint.local.table, columns)) {
+                        return Err(SchemaError::DuplicateConstraint(name));
+                    }
+                }
                 Kind::Foreign { target, primary } => {
-                    if !S::__table_ids().contains(&target.table) {
+                    if !crate::membership::contains_table::<S>(target.table) {
                         return Err(SchemaError::ConstraintTableMissing(name));
                     }
-                    if target.has_duplicate() {
+                    if !constraint.local.valid_key() || !target.valid_key() {
                         return Err(SchemaError::RepeatedKeyColumn(name));
                     }
                     if !primary
@@ -254,7 +509,20 @@ impl Constraints {
                 }
                 Kind::Check {
                     parameters: true, ..
-                } => return Err(SchemaError::CheckUsesParams(name)),
+                } => {
+                    return Err(SchemaError::CheckUsesParams(name));
+                }
+                Kind::Check {
+                    fingerprints: Some(ids),
+                    ..
+                } => {
+                    let program = CheckProgram::new(&ids.logical);
+                    if let Some(fingerprint) = program.fingerprint()
+                        && !checks.insert((constraint.local.table, fingerprint))
+                    {
+                        return Err(SchemaError::DuplicateConstraint(name));
+                    }
+                }
                 _ => {}
             }
         }
@@ -274,7 +542,7 @@ impl Constraints {
         };
         let column_names = |columns: &Columns| {
             columns
-                .ordered
+                .names
                 .iter()
                 .map(|name| if versioned { logical_name(name) } else { name }.to_string())
                 .collect::<Vec<_>>()
@@ -305,6 +573,9 @@ impl Constraints {
                 }
             };
             let mut columns = column_names(&constraint.local);
+            if matches!(constraint.kind, Kind::Unique) {
+                columns.sort_unstable();
+            }
             if matches!(constraint.kind, Kind::Check { .. }) {
                 if versioned {
                     columns.sort_unstable();
@@ -312,14 +583,17 @@ impl Constraints {
                     columns.clear();
                 }
             }
-            definitions.push(ConstraintDefinition {
-                name: constraint.name.to_owned(),
+            let mut definition = ConstraintDefinition {
                 table: table_name,
                 columns,
                 kind,
-            });
+            };
+            if versioned {
+                definition.canonicalize_foreign_pairs();
+            }
+            definitions.push(definition);
         }
-        definitions.sort_by(|a, b| a.name.cmp(&b.name));
+        definitions.sort_by(ConstraintDefinition::compare);
         Ok(definitions)
     }
 

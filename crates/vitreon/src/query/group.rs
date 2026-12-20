@@ -2,7 +2,12 @@ use std::{any::TypeId, collections::HashMap, hash::Hash, marker::PhantomData, sy
 
 use crate::{
     EncodedParams, EvalRow, ExecutionError, Expr, Number, Numeric, Predicate, Projection, Query,
-    ScalarValue, Select, migration::Encoding, numeric::Sum, schema::Invariant,
+    ScalarValue, Select,
+    input::{AnyLayout, Combined, InputLayout, MergeLayout},
+    membership::TableSource,
+    migration::Encoding,
+    numeric::Sum,
+    schema::Invariant,
 };
 
 /// A group of rows with the same key, or the sole group of an unkeyed aggregate.
@@ -27,6 +32,7 @@ pub struct GroupKey<T, K>(PhantomData<fn(T) -> K>);
 
 impl<T: 'static, K: Clone + Send + Sync + 'static> Projection<Group<T, K>> for GroupKey<T, K> {
     type Row = K;
+    type Layout = AnyLayout;
 
     fn __project(&self, row: &EvalRow, _: &EncodedParams) -> Result<K, ExecutionError> {
         Ok(row.get::<Group<T, K>>().key.clone())
@@ -63,7 +69,9 @@ impl<T: 'static, K: 'static> Group<T, K> {
     }
 
     /// Count rows for which the expression is non-NULL.
-    pub fn count<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, i64> {
+    pub fn count<V: ScalarValue, P: Projection<T, Row = V>>(
+        value: P,
+    ) -> Expr<Self, i64, P::Layout> {
         let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
@@ -80,7 +88,9 @@ impl<T: 'static, K: 'static> Group<T, K> {
 
     /// Sum non-NULL values. An empty or all-NULL input produces NULL.
     /// The sum must be representable exactly in the output type.
-    pub fn sum<V: Number>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
+    pub fn sum<V: Number, P: Projection<T, Row = V>>(
+        value: P,
+    ) -> Expr<Self, Option<V::Value>, P::Layout> {
         Self::numeric("group-sum", value, |sum, _| sum.finish())
     }
 
@@ -88,17 +98,17 @@ impl<T: 'static, K: 'static> Group<T, K> {
     ///
     /// Integer averages use `Decimal<38, 18>`. The average must be
     /// representable exactly in its output type.
-    pub fn avg<V: Number>(
-        value: impl Projection<T, Row = V>,
-    ) -> Expr<Self, Option<<V::Value as Numeric>::Average>> {
+    pub fn avg<V: Number, P: Projection<T, Row = V>>(
+        value: P,
+    ) -> Expr<Self, Option<<V::Value as Numeric>::Average>, P::Layout> {
         Self::numeric("group-average", value, Sum::average)
     }
 
-    fn numeric<V: Number, N: Numeric>(
+    fn numeric<V: Number, N: Numeric, P: Projection<T, Row = V>>(
         kind: &'static str,
-        value: impl Projection<T, Row = V>,
+        value: P,
         finish: fn(Sum, u64) -> Result<Option<N>, ExecutionError>,
-    ) -> Expr<Self, Option<N>> {
+    ) -> Expr<Self, Option<N>, P::Layout> {
         let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
@@ -116,20 +126,24 @@ impl<T: 'static, K: 'static> Group<T, K> {
     }
 
     /// Find the least non-NULL value, returning NULL if none exists.
-    pub fn min<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
+    pub fn min<V: ScalarValue, P: Projection<T, Row = V>>(
+        value: P,
+    ) -> Expr<Self, Option<V::Value>, P::Layout> {
         Self::extreme("group-min", value, Ord::min)
     }
 
     /// Find the greatest non-NULL value, returning NULL if none exists.
-    pub fn max<V: ScalarValue>(value: impl Projection<T, Row = V>) -> Expr<Self, Option<V::Value>> {
+    pub fn max<V: ScalarValue, P: Projection<T, Row = V>>(
+        value: P,
+    ) -> Expr<Self, Option<V::Value>, P::Layout> {
         Self::extreme("group-max", value, Ord::max)
     }
 
-    fn extreme<V: ScalarValue>(
+    fn extreme<V: ScalarValue, P: Projection<T, Row = V>>(
         kind: &'static str,
-        value: impl Projection<T, Row = V>,
+        value: P,
         pick: fn(V::Value, V::Value) -> V::Value,
-    ) -> Expr<Self, Option<V::Value>> {
+    ) -> Expr<Self, Option<V::Value>, P::Layout> {
         let fingerprint = value.__migration_fingerprint();
         Expr::new(value.__layouts(), move |row, params| {
             let group = row.get::<Self>();
@@ -148,27 +162,45 @@ impl<T: 'static, K: 'static> Group<T, K> {
     }
 }
 
-/// A grouped row source. Apply HAVING before projecting the groups.
-pub struct Grouped<T, K>(Query<Group<T, K>>);
+type GroupedSelect<T, K, R, Sources, L> = Select<Group<T, K>, R, Sources, L>;
 
-impl<T: 'static, K: 'static> Grouped<T, K> {
+/// A grouped row source. Apply HAVING before projecting the groups.
+pub struct Grouped<T, K, Sources = TableSource<T>, L = AnyLayout>(Query<Group<T, K>, Sources, L>);
+
+impl<T: 'static, K: 'static, Sources: 'static, L: InputLayout> Grouped<T, K, Sources, L> {
     /// Keep only groups whose predicate is TRUE.
-    pub fn having(self, predicate: Expr<Group<T, K>, impl Predicate>) -> Self {
-        Self(self.0.filter(predicate))
+    pub fn having<M: InputLayout>(
+        self,
+        predicate: Expr<Group<T, K>, impl Predicate, M>,
+    ) -> Grouped<T, K, Sources, Combined<L, M>>
+    where
+        L: MergeLayout<M>,
+    {
+        Grouped(self.0.filter(predicate))
     }
 
     /// Choose a key, aggregate, expression, or tuple of values to return.
-    pub fn select<P: Projection<Group<T, K>>>(self, projection: P) -> Select<Group<T, K>, P::Row> {
+    pub fn select<P: Projection<Group<T, K>>>(
+        self,
+        projection: P,
+    ) -> GroupedSelect<T, K, P::Row, Sources, Combined<L, P::Layout>>
+    where
+        L: MergeLayout<P::Layout>,
+    {
         self.0.select(projection)
     }
 }
 
-impl<T: 'static> Query<T> {
+impl<T: 'static, Sources: 'static, L: InputLayout> Query<T, Sources, L> {
     /// Group by a typed value or tuple of values. NULLs in the same key field
     /// are equal. No input produces no groups.
-    pub fn group_by<P: Projection<T>>(self, key: P) -> Grouped<T, P::Row>
+    pub fn group_by<P: Projection<T>>(
+        self,
+        key: P,
+    ) -> Grouped<T, P::Row, Sources, Combined<L, P::Layout>>
     where
         P::Row: Clone + Eq + Hash,
+        L: MergeLayout<P::Layout>,
     {
         let input = Arc::new(self);
         let validate = input.clone();
@@ -224,7 +256,7 @@ impl<T: 'static> Query<T> {
     }
 
     /// Form one aggregate group over the input, including when there are no rows.
-    pub fn aggregate(self) -> Grouped<T, ()> {
+    pub fn aggregate(self) -> Grouped<T, (), Sources, L> {
         let input = Arc::new(self);
         let validate = input.clone();
         let describe = input.clone();

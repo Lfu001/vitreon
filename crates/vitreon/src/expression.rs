@@ -9,8 +9,10 @@ use std::{
 use crate::{
     EncodedParams, EncodedRow, EncodedScalar, EvalRow, ExecutionError, HistoricalRow, Number,
     Numeric, Params, Predicate, PrepareError, Scalar, ScalarValue, Table,
+    input::{AnyLayout, Combined, InputLayout, MergeLayout, Uses},
     numeric::{self, Arithmetic},
     persistent_scalar,
+    record::{FieldToken, ParameterInput, Position, field_name},
     schema::{Invariant, logical_name},
 };
 
@@ -18,9 +20,24 @@ mod check;
 use check::CheckArgument;
 pub(crate) use check::{CheckProgram, SchemaExpression};
 
+type CaseLayout<Condition, WhenTrue, Otherwise> =
+    Combined<Combined<Condition, WhenTrue>, Otherwise>;
+
 /// A typed reference to a column from table `T` with scalar type `V`.
+///
+/// Derive the column accessors from the declaring table. A position by itself
+/// cannot construct a column.
+///
+/// ```compile_fail,E0308
+/// use vitreon::{Column, Here, Table};
+///
+/// #[derive(Table)]
+/// struct Entry { id: i64 }
+///
+/// let invalid = Column::<Entry, i64>::__field::<Here>(&());
+/// ```
 pub struct Column<T, V> {
-    pub(crate) name: &'static str,
+    name: fn() -> &'static str,
     pub(crate) index: usize,
     types: Invariant<(T, V)>,
 }
@@ -35,12 +52,31 @@ impl<T, V> Copy for Column<T, V> {}
 
 impl<T: Table, V: ScalarValue> Column<T, V> {
     #[doc(hidden)]
-    pub const fn __new(name: &'static str, index: usize) -> Self {
+    pub const fn __field<I>(_: &<T::__Fields as Position<I>>::Field) -> Self
+    where
+        T::__Fields: Position<I, Field: FieldToken<Value = V>>,
+    {
+        Self::from_record_position(
+            field_name::<<T::__Fields as Position<I>>::Field>,
+            <T::__Fields as Position<I>>::INDEX,
+        )
+    }
+
+    pub(crate) const fn from_record_position(name: fn() -> &'static str, index: usize) -> Self {
         Self {
             name,
             index,
             types: PhantomData,
         }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        (self.name)()
+    }
+
+    #[doc(hidden)]
+    pub const fn __key_position(self) -> usize {
+        self.index
     }
 
     pub(crate) fn get<'row>(&self, row: &'row EncodedRow) -> &'row V {
@@ -52,32 +88,32 @@ impl<T: Table, V: ScalarValue> Column<T, V> {
     }
 
     /// Test for equality, producing UNKNOWN if either value is NULL.
-    pub fn eq<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn eq<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).eq(rhs)
     }
 
     /// Test for inequality, producing UNKNOWN if either value is NULL.
-    pub fn ne<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn ne<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).ne(rhs)
     }
 
     /// Test for less than, producing UNKNOWN if either value is NULL.
-    pub fn lt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn lt<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).lt(rhs)
     }
 
     /// Test for less than or equal, producing UNKNOWN if either value is NULL.
-    pub fn le<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn le<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).le(rhs)
     }
 
     /// Test for greater than, producing UNKNOWN if either value is NULL.
-    pub fn gt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn gt<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).gt(rhs)
     }
 
     /// Test for greater than or equal, producing UNKNOWN if either value is NULL.
-    pub fn ge<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn ge<C, E: ComparisonOperand<T, V, C>>(self, rhs: E) -> Expr<T, V::Truth, E::Layout> {
         Expr::from(self).ge(rhs)
     }
 
@@ -128,39 +164,64 @@ type Key = dyn Fn(&EvalRow, &EncodedParams) -> Result<SortValue, ExecutionError>
 type Compare = dyn Fn(&SortValue, &SortValue) -> Ordering + Send + Sync;
 
 /// A typed expression and comparison direction for sorting rows.
-pub struct Order<T> {
+pub struct Order<T, L = AnyLayout> {
     layouts: Vec<TypeId>,
     pub(crate) key: Box<Key>,
     pub(crate) compare: Box<Compare>,
-    row: Invariant<T>,
+    row: Invariant<(T, L)>,
     pub(crate) fingerprint: Option<[u8; 32]>,
 }
 
-impl<T> Order<T> {
+impl<T, L> Order<T, L> {
+    pub(crate) fn erase_layout(self) -> Order<T> {
+        Order {
+            layouts: self.layouts,
+            key: self.key,
+            compare: self.compare,
+            row: PhantomData,
+            fingerprint: self.fingerprint,
+        }
+    }
+
     pub(crate) fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
         validate_layouts(&self.layouts, params)
     }
 }
 
 /// A typed reference to a value supplied when a prepared pipeline is bound.
-pub struct Param<V> {
-    index: usize,
+///
+/// Obtain references through the owning parameter layout's slots. A consumer
+/// cannot fabricate a parameter reference from its position and scalar type.
+///
+/// ```compile_fail,E0308
+/// use vitreon::{Here, Param, Params};
+///
+/// #[derive(Params)]
+/// struct Input { value: i64 }
+///
+/// let invalid = Param::<i64, Input>::__field::<Here>(&());
+/// ```
+pub struct Param<V, P = V> {
+    pub(crate) index: usize,
     pub(crate) params: TypeId,
-    value: Invariant<V>,
+    value: Invariant<(V, P)>,
 }
 
-impl<V> Copy for Param<V> {}
-impl<V> Clone for Param<V> {
+impl<V, P> Copy for Param<V, P> {}
+impl<V, P> Clone for Param<V, P> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<V: ScalarValue> Param<V> {
+impl<V: ScalarValue, P: Params> Param<V, P> {
     #[doc(hidden)]
-    pub fn __new<P: Params>(index: usize) -> Self {
+    pub fn __field<I>(_: &<<P::__Input as ParameterInput>::Fields as Position<I>>::Field) -> Self
+    where
+        <P::__Input as ParameterInput>::Fields: Position<I, Field: FieldToken<Value = V>>,
+    {
         Self {
-            index,
+            index: <<P::__Input as ParameterInput>::Fields as Position<I>>::INDEX,
             params: TypeId::of::<P>(),
             value: PhantomData,
         }
@@ -171,11 +232,6 @@ impl<V: ScalarValue> Param<V> {
         validate_layouts(&[self.params], layout)
     }
 
-    #[doc(hidden)]
-    pub fn __slot(&self) -> (TypeId, usize) {
-        (self.params, self.index)
-    }
-
     pub(crate) fn get(&self, params: &EncodedParams) -> V {
         params.scalar(self.index).get::<V>().clone()
     }
@@ -184,12 +240,12 @@ impl<V: ScalarValue> Param<V> {
 type Evaluate<V> = dyn Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError> + Send + Sync;
 
 /// A typed scalar expression over a row and its bound parameters.
-pub struct Expr<T, V> {
+pub struct Expr<T, V, L = AnyLayout> {
     pub(crate) evaluate: Arc<Evaluate<V>>,
     pub(crate) fingerprints: Option<Fingerprints>,
     pub(crate) check_columns: Vec<&'static str>,
     pub(crate) layouts: Vec<TypeId>,
-    row: Invariant<T>,
+    row: Invariant<(T, L)>,
 }
 
 #[derive(Clone)]
@@ -198,7 +254,7 @@ pub(crate) struct Fingerprints {
     pub(crate) logical: Arc<SchemaExpression>,
 }
 
-impl<T, V> Clone for Expr<T, V> {
+impl<T, V, L> Clone for Expr<T, V, L> {
     fn clone(&self) -> Self {
         Self {
             evaluate: self.evaluate.clone(),
@@ -218,18 +274,11 @@ pub(crate) fn validate_layouts(layouts: &[TypeId], params: TypeId) -> Result<(),
     }
 }
 
-impl<T: 'static, V: ScalarValue> Expr<T, V> {
+impl<T: 'static, V: ScalarValue, L: InputLayout> Expr<T, V, L> {
     pub(crate) fn new(
         layouts: Vec<TypeId>,
         evaluate: impl Fn(&EvalRow, &EncodedParams) -> Result<V, ExecutionError> + Send + Sync + 'static,
     ) -> Self {
-        let evaluate = move |row: &EvalRow, params: &EncodedParams| {
-            if V::__VALID_TYPE {
-                evaluate(row, params)
-            } else {
-                Err(ExecutionError::InvalidDecimalType)
-            }
-        };
         Self {
             evaluate: Arc::new(evaluate),
             fingerprints: None,
@@ -265,6 +314,16 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
     }
 
     pub(crate) fn constrained_key_columns(&self) -> Vec<&str> {
+        fn bound_value(node: &SchemaExpression) -> bool {
+            matches!(
+                node.argument,
+                CheckArgument::Parameter(_) | CheckArgument::Literal(_)
+            ) || matches!(
+                (node.operation, node.operands.as_slice()),
+                ("nullable" | "widen", [child]) if bound_value(child)
+            )
+        }
+
         fn collect<'a>(node: &'a SchemaExpression, names: &mut Vec<&'a str>) {
             match (node.operation, node.operands.as_slice()) {
                 ("predicate", [child]) => collect(child, names),
@@ -275,10 +334,7 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
                 ("eq", [left, right]) => {
                     for (column, value) in [(left, right), (right, left)] {
                         if let CheckArgument::Column(name) = &column.argument
-                            && matches!(
-                                value.argument,
-                                CheckArgument::Parameter(_) | CheckArgument::Literal(_)
-                            )
+                            && bound_value(value)
                         {
                             names.push(name);
                         }
@@ -333,15 +389,14 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         self
     }
 
-    /// Construct a typed literal.
-    pub fn literal(value: V) -> Self {
-        let stored = persistent_scalar::encode(&value);
-        Self::new(Vec::new(), move |_, _| Ok(value.clone())).describe_with(
-            "literal",
-            &[],
-            &stored,
-            CheckArgument::Literal(stored.clone()),
-        )
+    pub(crate) fn erase_layout(self) -> Expr<T, V> {
+        Expr {
+            evaluate: self.evaluate,
+            fingerprints: self.fingerprints,
+            check_columns: self.check_columns,
+            layouts: self.layouts,
+            row: PhantomData,
+        }
     }
 
     pub(crate) fn validate(&self, params: TypeId) -> Result<(), PrepareError> {
@@ -356,11 +411,11 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         (self.evaluate)(row, params)
     }
 
-    fn map<R: ScalarValue>(
+    pub(crate) fn map<R: ScalarValue>(
         self,
         name: &'static str,
         f: impl Fn(V) -> Result<R, ExecutionError> + Send + Sync + 'static,
-    ) -> Expr<T, R> {
+    ) -> Expr<T, R, L> {
         let operands = [self.fingerprints];
         let columns = self.check_columns;
         Expr::new(self.layouts, move |row, params| {
@@ -370,12 +425,15 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         .with_check_columns(columns)
     }
 
-    fn combine<R: ScalarValue>(
+    fn combine<R: ScalarValue, M: InputLayout>(
         self,
         name: &'static str,
-        rhs: impl IntoExpr<T, V>,
+        rhs: impl IntoExpr<T, V, Layout = M>,
         eval: impl Fn(V, V) -> Result<R, ExecutionError> + Send + Sync + 'static,
-    ) -> Expr<T, R> {
+    ) -> Expr<T, R, Combined<L, M>>
+    where
+        L: MergeLayout<M>,
+    {
         let rhs = rhs.into_expr();
         let operands = [self.fingerprints, rhs.fingerprints];
         let columns = self
@@ -400,12 +458,15 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
         self
     }
 
-    fn compare<C>(
+    fn compare<C, E: ComparisonOperand<T, V, C>>(
         self,
         name: &'static str,
-        rhs: impl ComparisonOperand<T, V, C>,
+        rhs: E,
         test: fn(Ordering) -> bool,
-    ) -> Expr<T, V::Truth> {
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.combine(name, rhs.into_comparison_expr(), move |a, b| {
             let result = a
                 .__as_value()
@@ -416,56 +477,92 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
     }
 
     /// Test for equality, producing UNKNOWN if either operand is NULL.
-    pub fn eq<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn eq<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("eq", rhs, Ordering::is_eq)
     }
 
     /// Test for inequality, producing UNKNOWN if either operand is NULL.
-    pub fn ne<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn ne<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("ne", rhs, Ordering::is_ne)
     }
 
     /// Test for less than, producing UNKNOWN if either operand is NULL.
-    pub fn lt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn lt<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("lt", rhs, Ordering::is_lt)
     }
 
     /// Test for less than or equal, producing UNKNOWN if either operand is NULL.
-    pub fn le<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn le<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("le", rhs, Ordering::is_le)
     }
 
     /// Test for greater than, producing UNKNOWN if either operand is NULL.
-    pub fn gt<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn gt<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("gt", rhs, Ordering::is_gt)
     }
 
     /// Test for greater than or equal, producing UNKNOWN if either operand is NULL.
-    pub fn ge<C>(self, rhs: impl ComparisonOperand<T, V, C>) -> Expr<T, V::Truth> {
+    pub fn ge<C, E: ComparisonOperand<T, V, C>>(
+        self,
+        rhs: E,
+    ) -> Expr<T, V::Truth, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.compare("ge", rhs, Ordering::is_ge)
     }
 
     /// Test whether the operand evaluates to NULL.
-    pub fn is_null(self) -> Expr<T, bool> {
+    pub fn is_null(self) -> Expr<T, bool, L> {
         self.map("is_null", |value| Ok(value.__value().is_none()))
     }
 
     /// Lift a non-null value into a nullable value; preserve existing NULLs.
-    pub fn nullable(self) -> Expr<T, Option<V::Value>> {
+    pub fn nullable(self) -> Expr<T, Option<V::Value>, L> {
         self.map("nullable", |value| Ok(value.__value()))
     }
 
     /// Sort ascending with explicit NULL placement.
-    pub fn asc_nulls(self, nulls: Nulls) -> Order<T> {
+    pub fn asc_nulls(self, nulls: Nulls) -> Order<T, L> {
         self.order(false, nulls)
     }
 
     /// Sort descending with explicit NULL placement.
-    pub fn desc_nulls(self, nulls: Nulls) -> Order<T> {
+    pub fn desc_nulls(self, nulls: Nulls) -> Order<T, L> {
         self.order(true, nulls)
     }
 
-    fn order(self, descending: bool, nulls: Nulls) -> Order<T> {
+    fn order(self, descending: bool, nulls: Nulls) -> Order<T, L> {
         let fingerprint = self.migration_fingerprint().map(|expression| {
             let mut order = crate::migration::Encoding::new(b"vitreon.migration.order.v1");
             order.raw(&expression);
@@ -494,30 +591,43 @@ impl<T: 'static, V: ScalarValue> Expr<T, V> {
     }
 }
 
-impl<T: 'static, V: Scalar> Expr<T, V> {
+impl<T: 'static, V: Scalar, L: InputLayout> Expr<T, V, L> {
     /// Sort a non-null expression ascending.
-    pub fn asc(self) -> Order<T> {
+    pub fn asc(self) -> Order<T, L> {
         self.order(false, Nulls::Last)
     }
 
     /// Sort a non-null expression descending.
-    pub fn desc(self) -> Order<T> {
+    pub fn desc(self) -> Order<T, L> {
         self.order(true, Nulls::Last)
     }
 }
 
-impl<T: 'static, P: Predicate> Expr<T, P> {
+impl<T: 'static, P: Predicate, L: InputLayout> Expr<T, P, L> {
     /// Evaluate left to right. FALSE on the left skips the right operand.
-    pub fn and(self, rhs: impl IntoExpr<T, P>) -> Self {
+    pub fn and<E: IntoExpr<T, P>>(self, rhs: E) -> Expr<T, P, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.logical(rhs, false)
     }
 
     /// Evaluate left to right. TRUE on the left skips the right operand.
-    pub fn or(self, rhs: impl IntoExpr<T, P>) -> Self {
+    pub fn or<E: IntoExpr<T, P>>(self, rhs: E) -> Expr<T, P, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         self.logical(rhs, true)
     }
 
-    fn logical(self, rhs: impl IntoExpr<T, P>, decisive: bool) -> Self {
+    fn logical<E: IntoExpr<T, P>>(
+        self,
+        rhs: E,
+        decisive: bool,
+    ) -> Expr<T, P, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         let rhs = rhs.into_expr();
         let operands = [self.fingerprints, rhs.fingerprints];
         let columns = self
@@ -526,7 +636,7 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
             .chain(rhs.check_columns)
             .collect();
         let layouts = self.layouts.into_iter().chain(rhs.layouts).collect();
-        Self::new(layouts, move |row, params| {
+        Expr::new(layouts, move |row, params| {
             let lhs = (self.evaluate)(row, params)?.__into_truth();
             if lhs == Some(decisive) {
                 return Ok(P::__truth(lhs));
@@ -544,11 +654,15 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
     }
 
     /// Evaluate only the selected branch. FALSE and UNKNOWN select `otherwise`.
-    pub fn case<V: ScalarValue>(
+    pub fn case<V: ScalarValue, A: IntoExpr<T, V>, B: IntoExpr<T, V>>(
         self,
-        when_true: impl IntoExpr<T, V>,
-        otherwise: impl IntoExpr<T, V>,
-    ) -> Expr<T, V> {
+        when_true: A,
+        otherwise: B,
+    ) -> Expr<T, V, CaseLayout<L, A::Layout, B::Layout>>
+    where
+        L: MergeLayout<A::Layout>,
+        Combined<L, A::Layout>: MergeLayout<B::Layout>,
+    {
         let when_true = when_true.into_expr();
         let otherwise = otherwise.into_expr();
         let operands = [
@@ -579,12 +693,12 @@ impl<T: 'static, P: Predicate> Expr<T, P> {
         .with_check_columns(columns)
     }
 
-    pub(crate) fn predicate(self) -> Expr<T, Option<bool>> {
+    pub(crate) fn predicate(self) -> Expr<T, Option<bool>, L> {
         self.map("predicate", |value| Ok(value.__into_truth()))
     }
 }
 
-impl<T: 'static, P: Predicate> Not for Expr<T, P> {
+impl<T: 'static, P: Predicate, L: InputLayout> Not for Expr<T, P, L> {
     type Output = Self;
 
     fn not(self) -> Self {
@@ -594,16 +708,23 @@ impl<T: 'static, P: Predicate> Not for Expr<T, P> {
     }
 }
 
-impl<T: 'static, V: Number> Expr<T, V> {
+impl<T: 'static, V: Number, L: InputLayout> Expr<T, V, L> {
     /// Convert exactly to the requested numeric type, preserving NULL.
-    pub fn cast<N: Numeric>(self) -> Expr<T, V::With<N>> {
+    pub fn cast<N: Numeric>(self) -> Expr<T, V::With<N>, L> {
         self.map("cast", |value| {
             let converted = value.__value().map(numeric::cast).transpose()?;
             Ok(V::__with(converted))
         })
     }
 
-    fn arithmetic(self, rhs: impl IntoExpr<T, V>, op: Arithmetic) -> Self {
+    fn arithmetic<E: IntoExpr<T, V>>(
+        self,
+        rhs: E,
+        op: Arithmetic,
+    ) -> Expr<T, V, Combined<L, E::Layout>>
+    where
+        L: MergeLayout<E::Layout>,
+    {
         let name = match op {
             Arithmetic::Add => "add",
             Arithmetic::Sub => "sub",
@@ -618,6 +739,19 @@ impl<T: 'static, V: Number> Expr<T, V> {
                 .transpose()?;
             Ok(V::__number(value))
         })
+    }
+}
+
+impl<T: 'static, V: ScalarValue> Expr<T, V> {
+    /// Construct a typed literal.
+    pub fn literal(value: V) -> Self {
+        let stored = persistent_scalar::encode(&value);
+        Self::new(Vec::new(), move |_, _| Ok(value.clone())).describe_with(
+            "literal",
+            &[],
+            &stored,
+            CheckArgument::Literal(stored.clone()),
+        )
     }
 }
 
@@ -638,24 +772,31 @@ impl<T: 'static, V: Number> Expr<T, V> {
 /// let change = Item::update().set(Item::quantity, i64::MAX);
 /// ```
 pub trait IntoExpr<T: 'static, V: ScalarValue> {
+    #[doc(hidden)]
+    type Layout: InputLayout;
+
     /// Convert this value into a typed expression.
-    fn into_expr(self) -> Expr<T, V>;
+    fn into_expr(self) -> Expr<T, V, Self::Layout>;
 }
 
-impl<T: 'static, V: ScalarValue> IntoExpr<T, V> for Expr<T, V> {
+impl<T: 'static, V: ScalarValue, L: InputLayout> IntoExpr<T, V> for Expr<T, V, L> {
+    type Layout = L;
+
     fn into_expr(self) -> Self {
         self
     }
 }
 
 impl<T: 'static, V: ScalarValue> IntoExpr<T, V> for V {
+    type Layout = AnyLayout;
+
     fn into_expr(self) -> Expr<T, V> {
         Expr::literal(self)
     }
 }
 
-impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
-    fn from(param: Param<V>) -> Self {
+impl<T: 'static, V: ScalarValue, P: Params> From<Param<V, P>> for Expr<T, V, Uses<P>> {
+    fn from(param: Param<V, P>) -> Self {
         Self::new(vec![param.params], move |_, p| Ok(param.get(p))).describe_with(
             "parameter",
             &[],
@@ -667,14 +808,15 @@ impl<T: 'static, V: ScalarValue> From<Param<V>> for Expr<T, V> {
 
 impl<T: Table, V: ScalarValue> From<Column<T, V>> for Expr<T, V> {
     fn from(column: Column<T, V>) -> Self {
+        let name = column.name();
         Self::new(Vec::new(), move |row, _| Ok(column.get(row.get()).clone()))
             .describe_with(
                 "column",
                 &[],
-                (column.index, column.name),
-                CheckArgument::Column(logical_name(column.name).to_owned()),
+                (column.index, name),
+                CheckArgument::Column(logical_name(name).to_owned()),
             )
-            .with_check_columns(vec![column.name])
+            .with_check_columns(vec![name])
     }
 }
 
@@ -687,13 +829,17 @@ impl<V: ScalarValue> Expr<HistoricalRow, V> {
     }
 }
 
-impl<T: 'static, V: ScalarValue> IntoExpr<T, V> for Param<V> {
-    fn into_expr(self) -> Expr<T, V> {
+impl<T: 'static, V: ScalarValue, P: Params> IntoExpr<T, V> for Param<V, P> {
+    type Layout = Uses<P>;
+
+    fn into_expr(self) -> Expr<T, V, Self::Layout> {
         Expr::from(self)
     }
 }
 
 impl<T: Table, V: ScalarValue> IntoExpr<T, V> for Column<T, V> {
+    type Layout = AnyLayout;
+
     fn into_expr(self) -> Expr<T, V> {
         Expr::from(self)
     }
@@ -708,31 +854,42 @@ impl<T: Table, V: ScalarValue> IntoExpr<T, V> for Column<T, V> {
 /// The conversion marker `C` is inferred by the compiler.
 pub trait ComparisonOperand<T: 'static, V: ScalarValue, C> {
     #[doc(hidden)]
-    fn into_comparison_expr(self) -> Expr<T, V>;
+    type Layout: InputLayout;
+
+    #[doc(hidden)]
+    fn into_comparison_expr(self) -> Expr<T, V, Self::Layout>;
 }
 
 pub struct Exact;
 pub struct Widened;
 
 impl<T: 'static, V: ScalarValue, E: IntoExpr<T, V>> ComparisonOperand<T, V, Exact> for E {
-    fn into_comparison_expr(self) -> Expr<T, V> {
+    type Layout = E::Layout;
+
+    fn into_comparison_expr(self) -> Expr<T, V, Self::Layout> {
         self.into_expr()
     }
 }
 
 impl<T: 'static, V: Scalar> ComparisonOperand<T, Option<V>, Widened> for V {
+    type Layout = AnyLayout;
+
     fn into_comparison_expr(self) -> Expr<T, Option<V>> {
         Expr::literal(Some(self))
     }
 }
 
-impl<T: 'static, V: Scalar> ComparisonOperand<T, Option<V>, Widened> for Param<V> {
-    fn into_comparison_expr(self) -> Expr<T, Option<V>> {
+impl<T: 'static, V: Scalar, P: Params> ComparisonOperand<T, Option<V>, Widened> for Param<V, P> {
+    type Layout = Uses<P>;
+
+    fn into_comparison_expr(self) -> Expr<T, Option<V>, Self::Layout> {
         Expr::from(self).nullable()
     }
 }
 
 impl<T: Table, V: Scalar> ComparisonOperand<T, Option<V>, Widened> for Column<T, V> {
+    type Layout = AnyLayout;
+
     fn into_comparison_expr(self) -> Expr<T, Option<V>> {
         self.nullable()
     }
@@ -740,13 +897,17 @@ impl<T: Table, V: Scalar> ComparisonOperand<T, Option<V>, Widened> for Column<T,
 
 macro_rules! widen {
     ($from:ty, $to:ty, $convert:expr) => {
-        impl<T: 'static> ComparisonOperand<T, $to, Widened> for Param<$from> {
-            fn into_comparison_expr(self) -> Expr<T, $to> {
+        impl<T: 'static, P: Params> ComparisonOperand<T, $to, Widened> for Param<$from, P> {
+            type Layout = Uses<P>;
+
+            fn into_comparison_expr(self) -> Expr<T, $to, Self::Layout> {
                 Expr::from(self).map("widen", |value| Ok($convert(value)))
             }
         }
 
         impl<T: Table> ComparisonOperand<T, $to, Widened> for Column<T, $from> {
+            type Layout = AnyLayout;
+
             fn into_comparison_expr(self) -> Expr<T, $to> {
                 Expr::from(self).map("widen", |value| Ok($convert(value)))
             }
@@ -760,16 +921,18 @@ widen!(Option<i32>, Option<i64>, |v: Option<i32>| v.map(i64::from));
 
 macro_rules! arithmetic_operator {
     ($trait:ident, $method:ident, $variant:ident) => {
-        impl<T: 'static, V: Number, R: IntoExpr<T, V>> $trait<R> for Expr<T, V> {
-            type Output = Self;
+        impl<T: 'static, V: Number, L: MergeLayout<R::Layout>, R: IntoExpr<T, V>> $trait<R>
+            for Expr<T, V, L>
+        {
+            type Output = Expr<T, V, Combined<L, R::Layout>>;
 
-            fn $method(self, rhs: R) -> Self {
+            fn $method(self, rhs: R) -> Self::Output {
                 self.arithmetic(rhs, Arithmetic::$variant)
             }
         }
 
         impl<T: Table, V: Number, R: IntoExpr<T, V>> $trait<R> for Column<T, V> {
-            type Output = Expr<T, V>;
+            type Output = Expr<T, V, R::Layout>;
 
             fn $method(self, rhs: R) -> Self::Output {
                 Expr::from(self).$method(rhs)

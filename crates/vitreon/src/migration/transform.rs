@@ -12,17 +12,40 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BindError, EncodedParams, EncodedRow, ExecutionError, Params, Pipeline, PrepareError,
-    ReadOperation, Schema, StoredColumn, StreamError, WriteOperation,
+    BatchInsert, BindError, EncodedParams, EncodedRow, ExecutionError, Insert, Params, Pipeline,
+    PointMutation, PrepareError, ReadOnly, ReadOperation, Schema, StoredColumn, StreamError, Table,
+    WriteOperation,
     database::Data,
     operation::sealed::Operation,
     persistent::Layout,
+    record::{ParameterInput, Record, ScalarInput},
     schema::{Invariant, logical_name},
     stream::{Cursor, ScanWork},
     transaction::IdentitySlot,
 };
 
 use super::{Encoding, LogicalSchema};
+
+mod handles;
+use handles::Invocation;
+pub use handles::{
+    RegisteredTransformInput, RegisteredTransformOutput, TransformHandles, TransformInput,
+    TransformOutput,
+};
+
+mod supported {
+    use super::*;
+
+    pub trait AllowedWrite {}
+    impl<T: Table, P: Params> AllowedWrite for Insert<T, P> {}
+    impl<T: Table> AllowedWrite for BatchInsert<T> {}
+    impl<O: WriteOperation<Output = u64>> AllowedWrite for PointMutation<O> {}
+}
+
+/// A mutation supported by a migration transform. Insert and upsert operations
+/// use their typed mappings. Updates and deletions require a declared unique key.
+pub trait TransformWrite: WriteOperation + supported::AllowedWrite {}
+impl<O: WriteOperation + supported::AllowedWrite> TransformWrite for O {}
 
 /// Failure to register or execute a custom migration transform.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,12 +57,9 @@ pub enum TransformError {
     /// Typed encoding or validation of an operation failed.
     #[error("invalid transform pipeline: {0}")]
     Pipeline(String),
-    /// An input or output belongs to a different registration.
+    /// A declared input or output belongs to a different registration.
     #[error("the transform capability belongs to a different registration")]
     WrongRegistration,
-    /// A transform tried to reopen the same registered input cursor.
-    #[error("each registered input may be opened once per invocation")]
-    InputAlreadyOpened,
     /// A supplied parameter did not match the registered scalar shape.
     #[error("transform parameters do not match their registered fields")]
     ParameterShape,
@@ -157,7 +177,7 @@ impl<S: Schema> TransformBuilder<S> {
         if name.is_empty() {
             return Err(TransformError::InvalidDeclaration);
         }
-        let layout = Layout::unbound::<S>(&S::__constraints(), true)
+        let layout = Layout::unbound::<S>(&crate::membership::constraints::<S>(), true)
             .map_err(|error| TransformError::Pipeline(error.to_string()))?;
         Ok(Self {
             id: Arc::new(()),
@@ -176,16 +196,51 @@ impl<S: Schema> TransformBuilder<S> {
     /// Register a typed input query with its bound parameters.
     ///
     /// The callback may open its cursor once. Reads acquire no row locks in
-    /// the private migration. Queries using `for_update` fail registration.
-    pub fn input<P: Params, O: ReadOperation>(
+    /// the private migration. The input layout must contain scalar fields.
+    ///
+    /// ```compile_fail,E0271
+    /// use vitreon::{Schema, Table, TransformBuilder, TransformLimits, pipeline};
+    ///
+    /// #[derive(Table)]
+    /// struct Item { id: i64 }
+    /// #[derive(Schema)]
+    /// struct Shop { items: Item }
+    ///
+    /// let mut builder = TransformBuilder::<Shop>::new("load", 1, TransformLimits::new(10, 10)).unwrap();
+    /// let query = pipeline! { schema: Shop, operation: Item::select(Item::id).for_update() };
+    /// let invalid = builder.input(&query, ());
+    /// ```
+    ///
+    /// ```compile_fail,E0271
+    /// use vitreon::{Batch, Schema, Table, TransformBuilder, TransformLimits, pipeline};
+    ///
+    /// #[derive(Table)]
+    /// struct Item { id: i64 }
+    /// #[derive(Schema)]
+    /// struct Shop { items: Item }
+    ///
+    /// let mut builder = TransformBuilder::<Shop>::new("load", 1, TransformLimits::new(10, 10)).unwrap();
+    /// let query = pipeline! {
+    ///     schema: Shop,
+    ///     params: Batch<Item> as _batch,
+    ///     operation: Item::select(Item::id),
+    /// };
+    /// let invalid = builder.input(&query, Batch::new(vec![]));
+    /// ```
+    pub fn input<P, O, R>(
         &mut self,
         pipeline: &Pipeline<S, P, O>,
         params: P,
-    ) -> Result<TransformInput<O::Row>, TransformError> {
+    ) -> Result<RegisteredTransformInput<O::Row>, TransformError>
+    where
+        P: Params<__Input = ScalarInput<R>>,
+        O: ReadOperation<Access = ReadOnly>,
+        R: Record,
+    {
         let operation = pipeline.operation.clone();
         let (mut digest, fields, tables) =
             describe::<P, O>(&self.layout, &*operation, b"vitreon.migration.input.v1")?;
-        let bound = params.__encode_params()?;
+        let bound = crate::record::encode_params(&params);
         let EncodedParams::Scalars(values) = &bound else {
             return Err(TransformError::ParameterShape);
         };
@@ -193,48 +248,74 @@ impl<S: Schema> TransformBuilder<S> {
         for value in values {
             value.persistent_value().encode_history(&mut digest);
         }
-        let index = self.inputs.len();
         self.inputs.push(digest.digest());
         self.reads.extend(tables);
-        Ok(TransformInput {
-            id: self.id.clone(),
-            index,
+        Ok(RegisteredTransformInput {
+            registration: self.id.clone(),
             bound: Arc::new(bound),
-            open: Box::new(move || operation.clone().cursor()),
+            open: Arc::new(move || operation.clone().cursor()),
         })
     }
 
     /// Register a typed mutation whose inputs the callback will supply.
     ///
     /// Use insert or upsert pipelines, or update and delete pipelines that
-    /// constrain every column of a declared primary or unique key by
-    /// equality with a parameter or literal. Generated identities are
-    /// unavailable inside a migration transform.
-    pub fn output<P: Params, O: WriteOperation>(
+    /// use `filter_key` with a [`crate::PointKey`] for a declared key.
+    ///
+    /// ```compile_fail,E0277
+    /// use vitreon::{Schema, Table, TransformBuilder, TransformLimits, pipeline};
+    ///
+    /// #[derive(Table)]
+    /// struct Item { #[vitreon(primary_key)] id: i64, count: i64 }
+    /// #[derive(Schema)]
+    /// struct Shop { items: Item }
+    ///
+    /// let mut builder = TransformBuilder::<Shop>::new("load", 1, TransformLimits::new(10, 10)).unwrap();
+    /// let update = pipeline! {
+    ///     schema: Shop,
+    ///     operation: Item::update().set(Item::count, 5).filter(Item::id.eq(1)),
+    /// };
+    /// let invalid = builder.output(&update);
+    /// ```
+    ///
+    /// ```compile_fail,E0277
+    /// use vitreon::{Schema, Table, TransformBuilder, TransformLimits, pipeline};
+    ///
+    /// #[derive(Table)]
+    /// struct Item { #[vitreon(primary_key)] id: i64 }
+    /// #[derive(Schema)]
+    /// struct Shop { items: Item }
+    ///
+    /// let mut builder = TransformBuilder::<Shop>::new("load", 1, TransformLimits::new(10, 10)).unwrap();
+    /// let insert = pipeline! {
+    ///     schema: Shop,
+    ///     operation: Item::insert().generated_identity::<(), _>(()),
+    /// };
+    /// let invalid = builder.output(&insert);
+    /// ```
+    pub fn output<P: Params, O: TransformWrite>(
         &mut self,
         pipeline: &Pipeline<S, P, O>,
-    ) -> Result<TransformOutput<P>, TransformError> {
+    ) -> Result<RegisteredTransformOutput<P>, TransformError> {
         let operation = pipeline.operation.clone();
         let (digest, fields, tables) =
             describe::<P, O>(&self.layout, &*operation, b"vitreon.migration.output.v1")?;
         let dependencies = operation.tables();
         self.outputs.push(digest.digest());
         self.writes.extend(tables);
-        Ok(TransformOutput {
-            id: self.id.clone(),
-            apply: Box::new(move |data, params, allowance| {
-                let batch_length = params.__migration_batch_rows();
+        Ok(RegisteredTransformOutput {
+            registration: self.id.clone(),
+            apply: Arc::new(move |data, params, allowance| {
+                let input = params.__input();
+                let batch_length = P::__Input::batch_len(&input);
                 let units = batch_length.unwrap_or(1).max(1);
                 if units > allowance {
                     return Err(TransformError::OutputBudget(allowance));
                 }
-                let encoded = params.__encode_params()?;
+                let encoded = P::__Input::encode(input);
                 match &encoded {
                     EncodedParams::Scalars(values) => verify_fields(values, &fields)?,
                     EncodedParams::Batch(rows) => {
-                        if batch_length != Some(rows.len()) {
-                            return Err(TransformError::ParameterShape);
-                        }
                         for row in rows {
                             verify_fields(row, &fields)?;
                         }
@@ -257,18 +338,28 @@ impl<S: Schema> TransformBuilder<S> {
 
     /// Attach an unwind-safe callback to the frozen input and output contract.
     ///
+    /// Pass the registered declarations the callback may use. Each invocation
+    /// receives fresh capabilities in the same shape, including on retry.
+    ///
     /// Calls run serially on the migration worker. A recoverable panic or
     /// error discards the database changes in the entire request. A retry may
     /// call the application again. External effects are the application's
     /// responsibility.
-    pub fn finish(
+    pub fn finish<H: TransformHandles>(
         self,
-        callback: impl Fn(&mut TransformContext<'_>) -> Result<(), TransformError>
+        handles: H,
+        callback: impl for<'id> Fn(
+            &mut TransformContext<'id>,
+            H::Scoped<'id>,
+        ) -> Result<(), TransformError>
         + RefUnwindSafe
         + Send
         + Sync
         + 'static,
-    ) -> Transform<S> {
+    ) -> Result<Transform<S>, TransformError> {
+        if !handles.in_registration(&self.id) {
+            return Err(TransformError::WrongRegistration);
+        }
         let mut contract = Encoding::new(b"vitreon.migration.transform.v1");
         for operations in [&self.inputs, &self.outputs] {
             contract.u64(operations.len() as u64);
@@ -278,7 +369,7 @@ impl<S: Schema> TransformBuilder<S> {
         }
         contract.u64(self.limits.scan_work as u64);
         contract.u64(self.limits.output_rows as u64);
-        Transform {
+        Ok(Transform {
             registration: Registration {
                 spec: TransformSpec {
                     name: self.name,
@@ -287,13 +378,16 @@ impl<S: Schema> TransformBuilder<S> {
                     reads: self.reads,
                     writes: self.writes,
                 },
-                id: self.id,
                 limits: self.limits,
-                callback: Arc::new(callback),
+                callback: Arc::new(move |context: &mut TransformContext<'_>| {
+                    let scoped = handles.scope(&context.invocation);
+                    callback(context, scoped)
+                }),
             },
-            logical: LogicalSchema::from_layout(&self.layout),
+            logical: LogicalSchema::from_layout(&self.layout)
+                .map_err(|error| TransformError::Pipeline(error.to_string()))?,
             schema: PhantomData,
-        }
+        })
     }
 }
 
@@ -315,9 +409,6 @@ fn describe<P: Params, O: Operation>(
     operation: &O,
     domain: &[u8],
 ) -> Result<(Encoding, Vec<StoredColumn>, BTreeSet<String>), TransformError> {
-    if let Some(name) = P::__invalid_type() {
-        return Err(PrepareError::InvalidParameterType(name).into());
-    }
     operation.validate(TypeId::of::<P>())?;
     let tables = operation
         .tables()
@@ -329,7 +420,7 @@ fn describe<P: Params, O: Operation>(
                 .ok_or(PrepareError::TableNotInSchema)
         })
         .collect::<Result<_, _>>()?;
-    let fields = P::__migration_fields().ok_or(TransformError::InvalidDeclaration)?;
+    let fields = crate::record::param_columns::<P>().ok_or(TransformError::InvalidDeclaration)?;
     let mut digest = Encoding::new(domain);
     digest.raw(
         &operation
@@ -351,34 +442,12 @@ pub struct Transform<S> {
     schema: Invariant<S>,
 }
 
-/// A callback's capability to open a registered typed input query.
-pub struct TransformInput<R> {
-    id: Arc<()>,
-    index: usize,
-    bound: Arc<EncodedParams>,
-    open: Box<dyn Fn() -> Cursor<R> + Send + Sync>,
-}
-
-// Capabilities retain immutable engine arguments. A cursor's mutable state
-// belongs to one invocation and is discarded if the callback unwinds.
-impl<R> RefUnwindSafe for TransformInput<R> {}
-
-/// A callback's capability to supply typed parameters to a registered write.
-pub struct TransformOutput<P> {
-    id: Arc<()>,
-    apply: Box<Apply<P>>,
-}
-
-impl<P> RefUnwindSafe for TransformOutput<P> {}
-
-type Apply<P> = dyn Fn(&mut Data, P, usize) -> Result<usize, TransformError> + Send + Sync;
 type Callback =
     dyn Fn(&mut TransformContext<'_>) -> Result<(), TransformError> + RefUnwindSafe + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Registration {
     pub(super) spec: TransformSpec,
-    id: Arc<()>,
     limits: TransformLimits,
     callback: Arc<Callback>,
 }
@@ -399,12 +468,11 @@ impl Registration {
             failure: Mutex::new(None),
         };
         let context = AssertUnwindSafe(TransformContext {
-            id: &self.id,
+            invocation: Invocation::new(),
             input: &input,
             output,
             limits: self.limits,
             written: 0,
-            opened: HashSet::new(),
             control: &control,
         });
         // Only the private attempt is asserted unwind-safe. The callback must
@@ -462,12 +530,11 @@ impl Control<'_> {
 
 /// Read the declared inputs and supply typed writes to the current draft.
 pub struct TransformContext<'a> {
-    id: &'a Arc<()>,
+    invocation: Invocation<'a>,
     input: &'a Data,
     output: &'a mut Data,
     limits: TransformLimits,
     written: usize,
-    opened: HashSet<usize>,
     control: &'a Control<'a>,
 }
 
@@ -478,20 +545,41 @@ impl<'a> TransformContext<'a> {
     }
 
     /// Open a registered query against the start-of-transform snapshot.
+    ///
+    /// Opening a cursor consumes the input capability.
+    ///
+    /// ```compile_fail,E0382
+    /// use vitreon::{TransformContext, TransformError, TransformInput};
+    ///
+    /// fn open_twice<'id>(
+    ///     context: &mut TransformContext<'id>,
+    ///     input: TransformInput<'id, i64>,
+    /// ) -> Result<(), TransformError> {
+    ///     drop(context.rows(input)?);
+    ///     drop(context.rows(input)?);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use vitreon::{TransformContext, TransformError, TransformInput};
+    ///
+    /// fn open_elsewhere<'first, 'second>(
+    ///     context: &mut TransformContext<'second>,
+    ///     input: TransformInput<'first, i64>,
+    /// ) -> Result<(), TransformError> {
+    ///     drop(context.rows(input)?);
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn rows<R>(
         &mut self,
-        input: &TransformInput<R>,
+        input: TransformInput<'a, R>,
     ) -> Result<TransformRows<'a, R>, TransformError> {
         self.control.check()?;
-        if !Arc::ptr_eq(self.id, &input.id) {
-            return self.control.track(Err(TransformError::WrongRegistration));
-        }
-        if !self.opened.insert(input.index) {
-            return self.control.track(Err(TransformError::InputAlreadyOpened));
-        }
         Ok(TransformRows {
             data: self.input,
-            params: input.bound.clone(),
+            params: input.bound,
             cursor: (input.open)(),
             work: ScanWork::migration(self.limits.scan_work, self.control.canceled.clone()),
             control: self.control,
@@ -502,15 +590,23 @@ impl<'a> TransformContext<'a> {
     /// Supply parameters for one declared mutation and check its result.
     ///
     /// An output failure aborts the request even if the callback continues.
+    ///
+    /// ```compile_fail
+    /// use vitreon::{TransformContext, TransformError, TransformOutput};
+    ///
+    /// fn write_elsewhere<'first, 'second>(
+    ///     context: &mut TransformContext<'second>,
+    ///     output: &TransformOutput<'first, i64>,
+    /// ) -> Result<(), TransformError> {
+    ///     context.write(output, 0)
+    /// }
+    /// ```
     pub fn write<P: Params>(
         &mut self,
-        output: &TransformOutput<P>,
+        output: &TransformOutput<'a, P>,
         params: P,
     ) -> Result<(), TransformError> {
         self.control.check()?;
-        if !Arc::ptr_eq(self.id, &output.id) {
-            return self.control.track(Err(TransformError::WrongRegistration));
-        }
         let allowance = self.limits.output_rows - self.written;
         let checked = (output.apply)(self.output, params, allowance).map_err(|error| {
             if matches!(error, TransformError::OutputBudget(_)) {

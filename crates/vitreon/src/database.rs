@@ -9,15 +9,17 @@ use std::{
 };
 
 use crate::{
-    BeginError, Column, CommitError, Constraints, CreateError, EncodedRow, EncodedScalar, EvalRow,
-    ExecutionError, ForkError, MigrationError, MigrationPlan, ObjectId, OpenError, Operation,
-    Params, Pipeline, PrepareError, Prepared, RequestId, RequestStatus, RequestStatusError,
-    RetryPolicy, ScalarValue, Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError, Table,
-    Target, Transaction,
+    AccessMode, BeginError, Column, CommitError, Committed, Completion, Constraints, CreateError,
+    EncodedRow, EncodedScalar, EvalRow, ExecutionError, ForkError, MigrationError, MigrationPlan,
+    ObjectId, OpenError, Operation, Params, PersistentStorage, Pipeline, PrepareError, Prepared,
+    ReadOnly, ReadWrite, RequestId, RequestStatus, RequestStatusError, RetryPolicy, ScalarValue,
+    Schema, SchemaError, SchemaHistory, SchemaPoint, StorageError, StorageMode, Table, Target,
+    TransactionError, Tx,
     concurrency::{Locks, Owner, RowId, WaitResult},
     persistent::{LookupPositions, Persistent, RequestLease, RowIdentities, StoredRows},
     schema::{Invariant, logical_name},
     target::Location,
+    transaction::Transaction,
 };
 
 mod backup;
@@ -36,26 +38,24 @@ use migration::{SchemaAdmission, SchemaBinding};
 /// Run `cargo run -p vitreon --example stock` from the workspace root.
 /// The example uses the `futures` executor and a fresh [temporary target](Target::temporary).
 /// The query sees the insert because it follows it in the same buffer.
-/// Read the row before committing and use the write ticket afterwards
-/// to check how many rows the committed insert affected.
+/// Read the row in the transaction callback and check the insert's row count
+/// after the driver confirms the commit.
 ///
 /// ```
 #[doc = include_str!("../examples/stock.rs")]
 /// ```
-pub struct Database<S> {
+pub struct Database<S, A = ReadWrite, P = PersistentStorage> {
     store: Arc<Store>,
     view: Arc<Data>,
-    read_only: bool,
-    schema: Invariant<S>,
+    types: Invariant<(S, A, P)>,
 }
 
-impl<S: Schema> Clone for Database<S> {
+impl<S: Schema, A: AccessMode, P: StorageMode> Clone for Database<S, A, P> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
             view: self.view.clone(),
-            read_only: self.read_only,
-            schema: PhantomData,
+            types: PhantomData,
         }
     }
 }
@@ -77,18 +77,18 @@ impl Admin {
 impl<S: Schema> Database<S> {
     /// Create an empty database and return a writable handle.
     ///
-    /// An occupied target returns [CreateError::AlreadyExists]. Invalid
-    /// columns or constraints return [CreateError::InvalidSchema]. Persistent
+    /// An occupied target returns [CreateError::AlreadyExists]. Persistent
     /// creation also checks the complete table layout and any bound history.
     /// See [Target::path] for placement and durability requirements.
-    pub async fn create(target: &Target) -> Result<Self, CreateError> {
+    pub async fn create<P: StorageMode>(
+        target: &Target<P>,
+    ) -> Result<Database<S, ReadWrite, P>, CreateError> {
         let store = match &target.0 {
             Location::Temporary(slot) => {
                 if slot.lock().unwrap().is_some() {
                     return Err(CreateError::AlreadyExists);
                 }
-                S::__validate_columns()?;
-                let constraints = S::__constraints();
+                let constraints = crate::membership::constraints::<S>();
                 constraints.validate_schema::<S>()?;
                 let mut slot = slot.lock().unwrap();
                 if slot.is_some() {
@@ -104,11 +104,12 @@ impl<S: Schema> Database<S> {
             }
             location => {
                 let path = location.persistent_path(true)?;
-                let (persistent, data) = Persistent::create::<S>(&path, S::__constraints())?;
+                let (persistent, data) =
+                    Persistent::create::<S>(&path, crate::membership::constraints::<S>())?;
                 Arc::new(Store::new::<S>(data, Some(persistent), HashMap::new()))
             }
         };
-        Ok(Self::new(store, false))
+        Ok(Database::new(store))
     }
 
     /// Open an existing database, checking that its schema matches `S`.
@@ -123,18 +124,21 @@ impl<S: Schema> Database<S> {
     /// Another open returns [StorageError::InUse] through [OpenError::Storage].
     /// Clone the handle to share it. Release all handles and transactions
     /// and let background work finish before opening the target again.
-    pub async fn open(target: &Target) -> Result<Self, OpenError> {
-        Self::open_with_access(target, false)
+    pub async fn open<P: StorageMode>(
+        target: &Target<P>,
+    ) -> Result<Database<S, ReadWrite, P>, OpenError> {
+        Self::open_with_access(target)
     }
 
     /// Open an existing database for reading, checking that its schema matches `S`.
     ///
     /// The ownership and schema checks of [Self::open] still apply. If the
     /// database needs [write recovery](StorageError::RecoveryRequired), use
-    /// [Self::open] to finish it first. Recording writes or locking reads on
-    /// this handle fails with [crate::RecordError::ReadOnly].
-    pub async fn open_read_only(target: &Target) -> Result<Self, OpenError> {
-        Self::open_with_access(target, true)
+    /// [Self::open] to finish it first. Its transactions accept ordinary reads.
+    pub async fn open_read_only<P: StorageMode>(
+        target: &Target<P>,
+    ) -> Result<Database<S, ReadOnly, P>, OpenError> {
+        Self::open_with_access(target)
     }
 
     /// Apply one declared schema migration to a closed persistent target.
@@ -168,6 +172,75 @@ impl<S: Schema> Database<S> {
         Ok(admin.typed::<S>().await?)
     }
 
+    /// Retry a persistent request with the same operations and inputs.
+    ///
+    /// If the request is active or has already committed, the callback will
+    /// not run. See [Self::request_status] for recovery from a lost response.
+    pub async fn transaction_with_request<W, V, E>(
+        &self,
+        request: RequestId,
+        callback: impl for<'id> AsyncFnOnce(&mut Tx<'id, S>) -> Result<Completion<'id, W, V>, E>,
+    ) -> Result<Committed<W, V>, TransactionError<E>> {
+        let engine = self.begin_inner(RetryPolicy::default(), Some(request))?;
+        Tx::run(engine, callback).await
+    }
+
+    fn open_with_access<A: AccessMode, P: StorageMode>(
+        target: &Target<P>,
+    ) -> Result<Database<S, A, P>, OpenError> {
+        let store = match &target.0 {
+            Location::Temporary(slot) => {
+                let store = slot.lock().unwrap().clone().ok_or(OpenError::NotFound)?;
+                if store.schema != TypeId::of::<S>() {
+                    return Err(OpenError::SchemaMismatch);
+                }
+                store
+            }
+            location => {
+                let path = location.persistent_path(false)?;
+                let (persistent, data, sequences) = Persistent::open::<S>(&path, A::READ_ONLY)?;
+                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
+            }
+        };
+        Ok(Database::new(store))
+    }
+
+    /// Copy a closed persistent seed to a fresh, independent target.
+    ///
+    /// The seed is opened exclusively and read-only. Its committed rows and
+    /// identity reservation floors are copied. The destination starts with
+    /// its own ownership and request history. A temporary destination uses
+    /// the same engine and remains available for the lifetime of its handles.
+    /// Persistent forks use a filesystem clone when available and copy the
+    /// authenticated table pages otherwise.
+    pub async fn fork<P: StorageMode>(
+        seed: &Target,
+        destination: &Target<P>,
+    ) -> Result<Database<S, ReadWrite, P>, ForkError> {
+        let seed_path = seed.0.persistent_path(false).map_err(OpenError::from)?;
+        let (mut seed, data, sequences) = Persistent::open::<S>(&seed_path, true)?;
+        let store = match &destination.0 {
+            Location::Temporary(slot) => {
+                let data = data.materialized()?;
+                let mut slot = slot.lock().unwrap();
+                if slot.is_some() {
+                    return Err(CreateError::AlreadyExists.into());
+                }
+                let store = Arc::new(Store::new::<S>(data, None, sequences));
+                *slot = Some(store.clone());
+                store
+            }
+            location => {
+                let path = location.persistent_path(true).map_err(CreateError::from)?;
+                let (persistent, data) = seed.fork_to::<S>(&path, data, &sequences)?;
+                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
+            }
+        };
+        Ok(Database::new(store))
+    }
+}
+
+impl<S: Schema, A: AccessMode, Storage: StorageMode> Database<S, A, Storage> {
     /// The active persistent storage format, or `None` for a temporary database.
     pub fn storage_format(&self) -> Option<crate::StorageFormat> {
         self.store
@@ -210,7 +283,7 @@ impl<S: Schema> Database<S> {
             .layout
             .history_table(TypeId::of::<T>())?
             .columns
-            .get(logical_name(column.name))
+            .get(logical_name(column.name()))
             .copied()
     }
 
@@ -228,75 +301,22 @@ impl<S: Schema> Database<S> {
         })
     }
 
-    fn open_with_access(target: &Target, read_only: bool) -> Result<Self, OpenError> {
-        let store = match &target.0 {
-            Location::Temporary(slot) => {
-                let store = slot.lock().unwrap().clone().ok_or(OpenError::NotFound)?;
-                if store.schema != TypeId::of::<S>() {
-                    return Err(OpenError::SchemaMismatch);
-                }
-                store
-            }
-            location => {
-                let path = location.persistent_path(false)?;
-                let (persistent, data, sequences) = Persistent::open::<S>(&path, read_only)?;
-                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
-            }
-        };
-        Ok(Self::new(store, read_only))
-    }
-
-    /// Copy a closed persistent seed to a fresh, independent target.
-    ///
-    /// The seed is opened exclusively and read-only. Its committed rows and
-    /// identity reservation floors are copied. The destination starts with
-    /// its own ownership and request history. A temporary destination uses
-    /// the same engine and remains available for the lifetime of its handles.
-    /// Persistent forks use a filesystem clone when available and copy the
-    /// authenticated table pages otherwise.
-    pub async fn fork(seed: &Target, destination: &Target) -> Result<Self, ForkError> {
-        if matches!(seed.0, Location::Temporary(_)) {
-            return Err(ForkError::TemporarySeed);
-        }
-        let seed_path = seed.0.persistent_path(false).map_err(OpenError::from)?;
-        let (mut seed, data, sequences) = Persistent::open::<S>(&seed_path, true)?;
-        let store = match &destination.0 {
-            Location::Temporary(slot) => {
-                let data = data.materialized()?;
-                let mut slot = slot.lock().unwrap();
-                if slot.is_some() {
-                    return Err(CreateError::AlreadyExists.into());
-                }
-                let store = Arc::new(Store::new::<S>(data, None, sequences));
-                *slot = Some(store.clone());
-                store
-            }
-            location => {
-                let path = location.persistent_path(true).map_err(CreateError::from)?;
-                let (persistent, data) = seed.fork_to::<S>(&path, data, &sequences)?;
-                Arc::new(Store::new::<S>(data, Some(persistent), sequences))
-            }
-        };
-        Ok(Self::new(store, false))
-    }
-
-    fn new(store: Arc<Store>, read_only: bool) -> Self {
+    fn new(store: Arc<Store>) -> Self {
         let view = Arc::new(store.state.lock().unwrap().data.empty_view());
         Self {
             store,
             view,
-            read_only,
-            schema: PhantomData,
+            types: PhantomData,
         }
     }
 
     /// Validate a logical pipeline for this database and prepare it for binding.
     ///
-    /// Returns a reusable [Prepared] on success. [PrepareError] identifies
-    /// tables outside the schema, incompatible parameter layouts and invalid
-    /// operations. Recording a bound operation on a different database fails
-    /// with [crate::RecordError::WrongDatabase]. Prepare the pipeline again
-    /// after reopening a persistent target.
+    /// The schema and input layout are checked when the pipeline is defined.
+    /// Preparation verifies the live database and returns a reusable [Prepared]
+    /// handle. Recording a bound operation on a different database fails with
+    /// [crate::RecordError::WrongDatabase]. Prepare the pipeline again after
+    /// reopening a persistent target.
     pub async fn prepare<P: Params, O: Operation>(
         &self,
         pipeline: &Pipeline<S, P, O>,
@@ -316,14 +336,11 @@ impl<S: Schema> Database<S> {
             .operation
             .tables()
             .into_iter()
-            .all(|id| S::__table_ids().contains(&id))
+            .all(crate::membership::contains_table::<S>)
         {
             return Err(PrepareError::TableNotInSchema);
         }
 
-        if let Some(name) = P::__invalid_type() {
-            return Err(PrepareError::InvalidParameterType(name));
-        }
         pipeline.operation.validate(TypeId::of::<P>())?;
         Ok(Prepared::new(
             self.store.identity.clone(),
@@ -331,51 +348,71 @@ impl<S: Schema> Database<S> {
         ))
     }
 
+    /// Run a serializable transaction and commit when the callback succeeds.
+    ///
+    /// The callback runs once. Returning an error aborts staged writes and
+    /// preserves the application error. Returning a completion requests a
+    /// commit. Committed outputs describe the final successful attempt.
+    ///
+    /// The driver may automatically replay recorded commands with the same
+    /// inputs before successful readback. To customize that policy, use
+    /// [Self::transaction_with_retry_policy]. For a persistent unknown
+    /// outcome, use the error's request ID with [Database::request_status].
+    ///
+    /// The callback handle keeps uncommitted writes under the driver's control.
+    ///
+    /// ```compile_fail,E0599
+    /// # use vitreon::{Database, Schema};
+    /// async fn begin<S: Schema>(db: &Database<S>) {
+    ///     let _ = db.begin().await;
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use vitreon::{Schema, Tx};
+    /// async fn commit<S: Schema>(tx: &mut Tx<'_, S>) {
+    ///     let _ = tx.commit().await;
+    /// }
+    /// ```
+    pub async fn transaction<W, V, E>(
+        &self,
+        callback: impl for<'id> AsyncFnOnce(
+            &mut Tx<'id, S, A, Storage>,
+        ) -> Result<Completion<'id, W, V>, E>,
+    ) -> Result<Committed<W, V>, TransactionError<E>> {
+        self.transaction_with_retry_policy(RetryPolicy::default(), callback)
+            .await
+    }
+
+    /// Run a scoped transaction with a custom retry limit.
+    pub async fn transaction_with_retry_policy<W, V, E>(
+        &self,
+        retry_policy: RetryPolicy,
+        callback: impl for<'id> AsyncFnOnce(
+            &mut Tx<'id, S, A, Storage>,
+        ) -> Result<Completion<'id, W, V>, E>,
+    ) -> Result<Committed<W, V>, TransactionError<E>> {
+        let engine = self.begin_inner(retry_policy, None)?;
+        Tx::run(engine, callback).await
+    }
+
     /// Begin a serializable transaction using the default [`RetryPolicy`].
     ///
     /// The transaction inherits the handle's access mode. A migration can
     /// invalidate the handle and return [BeginError::SchemaChanged]. In that
     /// case use [Admin::typed] to bind the current schema.
-    pub async fn begin(&self) -> Result<Transaction<S>, BeginError> {
+    #[cfg(test)]
+    pub(crate) async fn begin(&self) -> Result<Transaction<S>, BeginError> {
         self.begin_with_retry_policy(RetryPolicy::default()).await
     }
 
     /// Begin a serializable transaction with a custom retry limit.
-    pub async fn begin_with_retry_policy(
+    #[cfg(test)]
+    pub(crate) async fn begin_with_retry_policy(
         &self,
         retry_policy: RetryPolicy,
     ) -> Result<Transaction<S>, BeginError> {
         self.begin_inner(retry_policy, None)
-    }
-
-    /// Return the verified status of a persistent commit request.
-    ///
-    /// After an unknown outcome, drop all handles and transactions for the
-    /// stopped database, reopen it read-write if recovery is needed, and
-    /// query the original ID. An error leaves the outcome unresolved.
-    ///
-    /// # Resolve a lost write response
-    ///
-    /// Before awaiting [commit](Transaction::commit), save the
-    /// [request ID](Transaction::request_id) with the logical inputs in
-    /// durable application storage. Recover the ID with [RequestId::from_bytes]
-    /// and check it on the original database. A fork or restore has a new
-    /// request namespace.
-    ///
-    /// | Status | Action |
-    /// | --- | --- |
-    /// | [RequestStatus::Committed] | The write took effect. Query the data if you need its results. |
-    /// | [RequestStatus::Pending] | Wait for the active transaction and check again. |
-    /// | [RequestStatus::NotCommitted] | Retry the same logical write with [Self::begin_with_request]. |
-    ///
-    /// A status check does not reserve the ID. Another caller could acquire
-    /// it first. Handle [BeginError::RequestPending] or [BeginError::AlreadyCommitted]
-    /// by checking again. Transactions with only reads publish no completion record.
-    pub async fn request_status(
-        &self,
-        request: RequestId,
-    ) -> Result<RequestStatus, RequestStatusError> {
-        self.store.request_status(request)
     }
 
     /// Start a transaction to retry the same logical request.
@@ -383,7 +420,8 @@ impl<S: Schema> Database<S> {
     /// Use the ID from a previous transaction on this database. This rejects
     /// a committed or active request before recording or executing any new
     /// commands. A retry must resubmit the same logical operations and inputs.
-    pub async fn begin_with_request(
+    #[cfg(test)]
+    pub(crate) async fn begin_with_request(
         &self,
         request: RequestId,
     ) -> Result<Transaction<S>, BeginError> {
@@ -395,14 +433,46 @@ impl<S: Schema> Database<S> {
         retry_policy: RetryPolicy,
         request: Option<RequestId>,
     ) -> Result<Transaction<S>, BeginError> {
-        let (base, request) = self.store.begin(&self.view, self.read_only, request)?;
+        let (base, request) = self.store.begin(&self.view, A::READ_ONLY, request)?;
         Ok(Transaction::new(
             self.store.clone(),
             base,
-            self.read_only,
+            A::READ_ONLY,
             retry_policy,
             request,
         ))
+    }
+}
+
+impl<S: Schema, A: AccessMode> Database<S, A> {
+    /// Return the verified status of a persistent commit request.
+    ///
+    /// After an unknown outcome, drop all handles and transactions for the
+    /// stopped database, reopen it read-write if recovery is needed, and
+    /// query the original ID. An error leaves the outcome unresolved.
+    ///
+    /// # Resolve a lost write response
+    ///
+    /// During the [transaction callback](Self::transaction), save the
+    /// [request ID](Tx::request_id) with the logical inputs in
+    /// durable application storage. Recover the ID with [RequestId::from_bytes]
+    /// and check it on the original database. A fork or restore has a new
+    /// request namespace.
+    ///
+    /// | Status | Action |
+    /// | --- | --- |
+    /// | [RequestStatus::Committed] | The write took effect. Query the data if you need its results. |
+    /// | [RequestStatus::Pending] | Wait for the active transaction and check again. |
+    /// | [RequestStatus::NotCommitted] | Retry the same logical write with [Database::transaction_with_request]. |
+    ///
+    /// A status check does not reserve the ID. Another caller could acquire
+    /// it first. Handle [BeginError::RequestPending] or [BeginError::AlreadyCommitted]
+    /// by checking again. Transactions with only reads publish no completion record.
+    pub async fn request_status(
+        &self,
+        request: RequestId,
+    ) -> Result<RequestStatus, RequestStatusError> {
+        self.store.request_status(request)
     }
 
     #[cfg(feature = "fault-injection")]

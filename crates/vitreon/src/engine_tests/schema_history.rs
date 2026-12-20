@@ -6,9 +6,9 @@
 use std::{collections::BTreeMap, env, fs, path::Path, process::Command, sync::OnceLock};
 
 use db::{
-    Constraints, Database, ExecutionError, HistoryError, Migration, MigrationError, OpenError,
-    Operation, ParamLayout, Params, Pipeline, PipelineDescriptor, Prepared, Query, ReadOperation,
-    RequestId, RequestStatus, Schema, SchemaHistory, StorageError, Table, Target, Uuid,
+    Database, ExecutionError, HistoryError, Migration, MigrationError, OpenError, ParamLayout,
+    Params, Pipeline, PipelineDescriptor, Prepared, Query, ReadOperation, RequestId, RequestStatus,
+    Schema, SchemaHistory, StorageError, Table, Target, Uuid,
 };
 use futures::executor::block_on;
 use tempfile::tempdir;
@@ -21,6 +21,7 @@ const LINEAGE: Uuid = Uuid::from_bytes([
 struct StockV1 {
     #[vitreon(primary_key)]
     sku: i64,
+    #[vitreon(check(ge(0)))]
     available: i64,
 }
 
@@ -31,14 +32,10 @@ struct Facility {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v1, history = history_v1)]
+#[vitreon(history = history_v1)]
 struct ShopV1 {
     stock: StockV1,
     facilities: Facility,
-}
-
-fn constraints_v1() -> Constraints {
-    Constraints::new().check("positive_stock", StockV1::available.ge(0))
 }
 
 fn history_v1() -> &'static SchemaHistory {
@@ -48,49 +45,47 @@ fn history_v1() -> &'static SchemaHistory {
 
 #[derive(Table, Params)]
 struct ReorderedStock {
+    #[vitreon(check(ge(0)))]
     available: i64,
     #[vitreon(primary_key)]
     sku: i64,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = equivalent_constraints, history = history_v1)]
+#[vitreon(history = history_v1)]
 struct EquivalentShop {
     facilities: Facility,
     stock: ReorderedStock,
-}
-
-fn equivalent_constraints() -> Constraints {
-    Constraints::new().check("positive_stock", ReorderedStock::available.ge(0))
 }
 
 #[derive(Table)]
 struct RawStock {
     #[vitreon(primary_key)]
     sku: i64,
+    #[vitreon(check(ge(0)))]
     r#available: i64,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = raw_constraints, history = history_v1)]
+#[vitreon(history = history_v1)]
 struct RawShop {
     r#stock: RawStock,
     facilities: Facility,
 }
 
-fn raw_constraints() -> Constraints {
-    Constraints::new().check("positive_stock", RawStock::available.ge(0))
+#[derive(Table)]
+struct WeakenedStock {
+    #[vitreon(check(ge(-1)))]
+    available: i64,
+    #[vitreon(primary_key)]
+    sku: i64,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = weakened_constraints, history = weakened_history)]
+#[vitreon(history = weakened_history)]
 struct WeakenedShop {
     facilities: Facility,
-    stock: ReorderedStock,
-}
-
-fn weakened_constraints() -> Constraints {
-    Constraints::new().check("positive_stock", ReorderedStock::available.ge(-1))
+    stock: WeakenedStock,
 }
 
 fn weakened_history() -> &'static SchemaHistory {
@@ -99,7 +94,7 @@ fn weakened_history() -> &'static SchemaHistory {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v1, history = partial_history)]
+#[vitreon(history = partial_history)]
 struct PartialShop {
     stock: StockV1,
 }
@@ -113,18 +108,15 @@ fn partial_history() -> &'static SchemaHistory {
 struct StockV2 {
     #[vitreon(primary_key)]
     sku: i64,
+    #[vitreon(check(ge(0)))]
     on_hand: i64,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v2, history = history_v2)]
+#[vitreon(history = history_v2)]
 struct ShopV2 {
     facilities: Facility,
     inventory: StockV2,
-}
-
-fn constraints_v2() -> Constraints {
-    Constraints::new().check("positive_stock", StockV2::on_hand.ge(0))
 }
 
 fn history_v2() -> &'static SchemaHistory {
@@ -139,7 +131,7 @@ fn history_v2() -> &'static SchemaHistory {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v2, history = reordered_history_v2)]
+#[vitreon(history = reordered_history_v2)]
 struct RewrittenShopV2 {
     facilities: Facility,
     inventory: StockV2,
@@ -158,33 +150,26 @@ fn reordered_history_v2() -> &'static SchemaHistory {
 
 #[derive(Table)]
 struct Listing {
+    #[vitreon(check(ge(0)))]
     on_hand: i64,
     #[vitreon(primary_key)]
     sku: i64,
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v3, history = locked_v3)]
+#[vitreon(history = locked_v3)]
 struct ShopV3 {
     inventory: Listing,
     locations: Facility,
 }
 
-fn constraints_v3() -> Constraints {
-    Constraints::new().check("positive_stock", Listing::on_hand.ge(0))
-}
-
 fn readd_stock_column(parent: &SchemaHistory, fill: i64) -> Migration {
     Migration::after(parent.clone(), 3)
-        .drop_constraint("positive_stock")
+        .drop_check("inventory", Migration::check_column::<i64>("on_hand").ge(0))
         .drop_column(StockV2::on_hand)
         .add_column(Listing::on_hand, fill)
         .rename_table::<Facility>("locations")
-        .add_check(
-            "positive_stock",
-            "inventory",
-            Migration::check_column::<i64>("on_hand").ge(0),
-        )
+        .add_check("inventory", Migration::check_column::<i64>("on_hand").ge(0))
 }
 
 fn history_v3() -> &'static SchemaHistory {
@@ -207,7 +192,7 @@ fn locked_v3() -> &'static SchemaHistory {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v3, history = invalid_fill_history)]
+#[vitreon(history = invalid_fill_history)]
 struct InvalidFillShop {
     inventory: Listing,
     locations: Facility,
@@ -223,7 +208,7 @@ fn invalid_fill_history() -> &'static SchemaHistory {
 }
 
 #[derive(Schema)]
-#[vitreon(constraints = constraints_v3, history = replacement_table_history)]
+#[vitreon(history = replacement_table_history)]
 struct ReplacementTableShop {
     inventory: Listing,
     locations: Facility,
@@ -240,8 +225,8 @@ fn replacement_table_history() -> &'static SchemaHistory {
     })
 }
 
-async fn prepare<S: Schema, P: Params, O: Operation>(
-    db: &Database<S>,
+async fn prepare<S: Schema, P: Params, O: db::OperationFor<S, P, I>, I>(
+    db: &Database<S, impl db::AccessMode>,
     operation: O,
 ) -> Prepared<S, P, O> {
     db.prepare(&Pipeline::new(PipelineDescriptor {
@@ -252,8 +237,8 @@ async fn prepare<S: Schema, P: Params, O: Operation>(
     .unwrap()
 }
 
-async fn read<S: Schema, P: Params, O: ReadOperation>(
-    db: &Database<S>,
+async fn read<S: Schema, P: Params, O: ReadOperation + db::OperationFor<S, P, I>, I>(
+    db: &Database<S, impl db::AccessMode>,
     operation: O,
     params: P,
 ) -> Vec<O::Row> {
@@ -275,9 +260,9 @@ async fn read<S: Schema, P: Params, O: ReadOperation>(
 async fn insert_stock(db: &Database<ShopV1>) -> RequestId {
     let prepared = prepare(
         db,
-        StockV1::insert()
-            .generated_identity(StockV1::sku)
-            .value(StockV1::available, ParamLayout::<i64>::new().slots()),
+        StockV1::insert().generated_identity(StockV1IdentityValues {
+            available: ParamLayout::<i64>::new().slots(),
+        }),
     )
     .await;
     let mut transaction = db.begin().await.unwrap();
@@ -293,9 +278,9 @@ async fn insert_stock(db: &Database<ShopV1>) -> RequestId {
 async fn abandon_generated_stock_id(db: &Database<ShopV1>) {
     let prepared = prepare(
         db,
-        StockV1::insert()
-            .generated_identity(StockV1::sku)
-            .value(StockV1::available, ParamLayout::<i64>::new().slots()),
+        StockV1::insert().generated_identity(StockV1IdentityValues {
+            available: ParamLayout::<i64>::new().slots(),
+        }),
     )
     .await;
     let mut transaction = db.begin().await.unwrap();
@@ -304,7 +289,7 @@ async fn abandon_generated_stock_id(db: &Database<ShopV1>) {
     transaction.submit(encoder.finish()).await.unwrap();
 }
 
-async fn v3_rows(db: &Database<ShopV3>) -> Vec<(i64, i64)> {
+async fn v3_rows(db: &Database<ShopV3, impl db::AccessMode>) -> Vec<(i64, i64)> {
     read(
         db,
         Query::lookup(Listing::sku, ParamLayout::<i64>::new().slots())
@@ -466,7 +451,7 @@ fn history_and_identities_survive_migration_and_process_restart() {
         assert!(matches!(
             Database::<InvalidFillShop>::migrate_from::<ShopV2>(&target).await,
             Err(MigrationError::Data(ExecutionError::CheckViolation(
-                "positive_stock"
+                "Listing(on_hand) ge(0)"
             )))
         ));
         assert_eq!(files(&path), before);
@@ -494,7 +479,7 @@ fn history_and_identities_survive_migration_and_process_restart() {
         let child = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
-                "schema_history::schema_history_restart_child",
+                "engine_tests::schema_history::schema_history_restart_child",
                 "--nocapture",
             ])
             .env("VITREON_SCHEMA_HISTORY_RESTART_TARGET", &path)
@@ -513,9 +498,9 @@ fn history_and_identities_survive_migration_and_process_restart() {
         let db = Database::<ShopV3>::open(&target).await.unwrap();
         let prepared = prepare(
             &db,
-            Listing::insert()
-                .generated_identity(Listing::sku)
-                .value(Listing::on_hand, ParamLayout::<i64>::new().slots()),
+            Listing::insert().generated_identity(ListingIdentityValues {
+                on_hand: ParamLayout::<i64>::new().slots(),
+            }),
         )
         .await;
         let mut transaction = db.begin().await.unwrap();
@@ -550,9 +535,9 @@ fn history_and_identities_survive_migration_and_process_restart() {
         assert_ne!(replacement.table_id::<Listing>(), Some(stock_id));
         let prepared = prepare(
             &replacement,
-            Listing::insert()
-                .generated_identity(Listing::sku)
-                .value(Listing::on_hand, ParamLayout::<i64>::new().slots()),
+            Listing::insert().generated_identity(ListingIdentityValues {
+                on_hand: ParamLayout::<i64>::new().slots(),
+            }),
         )
         .await;
         let mut transaction = replacement.begin().await.unwrap();
@@ -595,16 +580,69 @@ fn equivalent_declarations_encode_identically() {
     assert_eq!(
         history_v3().point().history_id(),
         [
-            5, 5, 142, 54, 63, 227, 58, 119, 111, 176, 87, 96, 110, 65, 201, 65, 244, 1, 164, 201,
-            75, 168, 218, 239, 205, 100, 169, 205, 197, 131, 31, 175
+            163, 246, 249, 35, 21, 97, 73, 61, 201, 44, 18, 180, 178, 101, 89, 215, 173, 255, 48,
+            12, 146, 53, 162, 222, 131, 70, 130, 1, 214, 71, 244, 36
         ]
     );
 }
 
 #[test]
+fn anonymous_constraint_order_does_not_change_history() {
+    #[derive(Table)]
+    #[vitreon(unique(code, tenant))]
+    struct Original {
+        #[vitreon(check(ge(0)), check(le(100)))]
+        code: i64,
+        tenant: i32,
+    }
+
+    type Code = i64;
+
+    #[derive(Table)]
+    #[vitreon(unique(tenant, code))]
+    struct Reordered {
+        tenant: i32,
+        #[vitreon(check(le(0x64_i64)), check(ge(0_i64)))]
+        code: Code,
+    }
+
+    #[derive(Table)]
+    #[vitreon(unique(tenant, code))]
+    struct LowerBound {
+        tenant: i32,
+        #[vitreon(check(ge(0)))]
+        code: i64,
+    }
+
+    #[derive(Schema)]
+    struct First {
+        rows: Original,
+    }
+    #[derive(Schema)]
+    struct Equivalent {
+        rows: Reordered,
+    }
+    #[derive(Schema)]
+    struct After {
+        rows: LowerBound,
+    }
+
+    let first = SchemaHistory::initial::<First>(LINEAGE, 1).unwrap();
+    let reordered = SchemaHistory::initial::<Equivalent>(LINEAGE, 1).unwrap();
+    assert_eq!(
+        first.initialize_lock::<First>().unwrap(),
+        reordered.initialize_lock::<Equivalent>().unwrap()
+    );
+    Migration::after(first, 2)
+        .drop_check("rows", Migration::check_column::<i64>("code").le(100))
+        .finish::<After>()
+        .unwrap();
+}
+
+#[test]
 fn identical_column_replacement_on_different_parents_creates_distinct_ids() {
     #[derive(Schema)]
-    #[vitreon(constraints = constraints_v3, history = alternate_history)]
+    #[vitreon(history = alternate_history)]
     struct AlternateShop {
         inventory: Listing,
         locations: Facility,
@@ -654,13 +692,13 @@ fn identical_column_replacement_on_different_parents_creates_distinct_ids() {
 #[test]
 fn lock_mount_checks_framing_and_audit_detects_latent_record_damage() {
     let lock = history_v3().initialize_lock::<ShopV3>().unwrap();
-    assert_eq!(&lock[..8], b"VTSLOCK1");
+    assert_eq!(&lock[..8], b"VTSLOCK2");
     let metadata_len = u64::from_le_bytes(lock[8..16].try_into().unwrap()) as usize;
     let body = 16 + metadata_len;
     let mut trailing = lock.clone();
     trailing.push(0);
     let mut version = lock.clone();
-    version[7] = b'2';
+    version[7] = b'1';
     let mut oversized = lock.clone();
     oversized[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     let mut invalid_utf8 = lock.clone();
@@ -795,34 +833,25 @@ fn column_addition_to_a_new_table_replays_to_identical_lock_bytes() {
 fn history_derives_previous_typed_references_without_a_previous_rust_schema() {
     #[derive(Table)]
     struct Original {
+        #[vitreon(check(ge(0)))]
         sku: i64,
         amount: i64,
+        #[vitreon(check(lt(200)))]
         obsolete: i64,
     }
     #[derive(Schema)]
-    #[vitreon(constraints = original_constraints)]
     struct FrozenRoot {
         stock: Original,
     }
     #[derive(Table)]
     struct Current {
+        #[vitreon(check(ge(0)))]
         item_key: i64,
         quantity: Option<i64>,
     }
     #[derive(Schema)]
-    #[vitreon(constraints = current_constraints)]
     struct CurrentSchema {
         stock: Current,
-    }
-
-    fn original_constraints() -> Constraints {
-        Constraints::new()
-            .check("positive_sku", Original::sku.ge(0))
-            .check("obsolete_limit", Original::obsolete.lt(200))
-    }
-
-    fn current_constraints() -> Constraints {
-        Constraints::new().check("positive_sku", Current::item_key.ge(0))
     }
 
     let root = SchemaHistory::initial::<FrozenRoot>(LINEAGE, 1).unwrap();
@@ -832,13 +861,9 @@ fn history_derives_previous_typed_references_without_a_previous_rust_schema() {
     let obsolete = loaded.column::<i64>("stock", "obsolete").unwrap();
     let intermediate = Migration::after(loaded, 2)
         .rename_column(old, "on_hand")
-        .add_check(
-            "bounded",
-            "stock",
-            Migration::check_column::<i64>("on_hand").le(10),
-        )
-        .add_unique("distinct_on_hand", "stock", ["on_hand"])
-        .drop_constraint("obsolete_limit")
+        .add_check("stock", Migration::check_column::<i64>("on_hand").le(10))
+        .add_unique("stock", ["on_hand"])
+        .drop_check("stock", Migration::check_column::<i64>("obsolete").lt(200))
         .drop_column(obsolete)
         .derive()
         .unwrap();
@@ -859,8 +884,8 @@ fn history_derives_previous_typed_references_without_a_previous_rust_schema() {
     let predecessor = intermediate.column::<i64>("stock", "on_hand").unwrap();
     let checked = intermediate.column::<i64>("stock", "sku").unwrap();
     let latest = Migration::after(intermediate.clone(), 3)
-        .drop_constraint("bounded")
-        .drop_constraint("distinct_on_hand")
+        .drop_check("stock", Migration::check_column::<i64>("on_hand").le(10))
+        .drop_unique("stock", ["on_hand"])
         .drop_column(predecessor)
         .rename_column(checked, "item_key")
         .add_historical_column(
@@ -880,6 +905,310 @@ fn history_derives_previous_typed_references_without_a_previous_rust_schema() {
 }
 
 #[test]
+fn composite_foreign_key_history_is_canonical_by_column_pair() {
+    #[derive(Table, Params)]
+    struct Parent {
+        #[vitreon(primary_key)]
+        tenant: i64,
+        #[vitreon(primary_key)]
+        id: i64,
+    }
+
+    #[derive(Table, Params)]
+    #[vitreon(foreign_key((tenant, parent), (Parent::tenant, Parent::id)))]
+    struct Child {
+        tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Table, Params)]
+    #[vitreon(foreign_key((parent, tenant), (Parent::id, Parent::tenant)))]
+    struct Reordered {
+        tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Table)]
+    #[vitreon(foreign_key((tenant, parent), (Parent::id, Parent::tenant)))]
+    struct Swapped {
+        tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Table)]
+    #[vitreon(foreign_key((tenant, parent), (Parent::tenant, Parent::id)))]
+    #[vitreon(foreign_key((tenant, parent), (Parent::id, Parent::tenant)))]
+    struct TwoMappings {
+        tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Schema)]
+    #[vitreon(history = root_history)]
+    struct Root {
+        parent: Parent,
+        child: Child,
+    }
+
+    #[derive(Schema)]
+    #[vitreon(history = root_history)]
+    struct Equivalent {
+        parent: Parent,
+        child: Reordered,
+    }
+
+    #[derive(Schema)]
+    struct Different {
+        parent: Parent,
+        child: Swapped,
+    }
+
+    #[derive(Schema)]
+    struct Both {
+        parent: Parent,
+        child: TwoMappings,
+    }
+
+    fn root_history() -> &'static SchemaHistory {
+        static HISTORY: OnceLock<SchemaHistory> = OnceLock::new();
+        HISTORY.get_or_init(|| SchemaHistory::initial::<Root>(LINEAGE, 1).unwrap())
+    }
+
+    let history = root_history();
+    let root_lock = history.initialize_lock::<Root>().unwrap();
+    let equivalent = SchemaHistory::initial::<Equivalent>(LINEAGE, 1).unwrap();
+    assert_eq!(equivalent.point(), history.point());
+    assert_eq!(
+        equivalent.initialize_lock::<Equivalent>().unwrap(),
+        root_lock
+    );
+    history.verify_schema::<Equivalent>().unwrap();
+    assert_eq!(
+        history.verify_schema::<Different>(),
+        Err(HistoryError::DestinationMismatch)
+    );
+
+    let mounted = mount::<Root>(history);
+    assert!(matches!(
+        Migration::after(mounted.clone(), 2)
+            .add_foreign_key("child", ["parent", "tenant"], "parent", ["id", "tenant"])
+            .derive(),
+        Err(HistoryError::InvalidOperation(0))
+    ));
+    let both = Migration::after(mounted.clone(), 2)
+        .add_foreign_key("child", ["tenant", "parent"], "parent", ["id", "tenant"])
+        .finish::<Both>()
+        .unwrap();
+    let both_reordered = Migration::after(mounted, 2)
+        .add_foreign_key("child", ["parent", "tenant"], "parent", ["tenant", "id"])
+        .derive()
+        .unwrap();
+    let both_lock = both.update_lock::<Both>(&root_lock).unwrap();
+    assert_eq!(
+        both_reordered.update_lock::<Both>(&root_lock).unwrap(),
+        both_lock
+    );
+    let both = SchemaHistory::from_lock(Box::leak(both_lock.clone().into_boxed_slice())).unwrap();
+    let different = Migration::after(both, 3)
+        .drop_foreign_key("child", ["parent", "tenant"], "parent", ["id", "tenant"])
+        .finish::<Different>()
+        .unwrap();
+    different.update_lock::<Different>(&both_lock).unwrap();
+
+    assert!(
+        Migration::after(different, 4)
+            .add_foreign_key(
+                "child",
+                ["tenant", "parent", "tenant"],
+                "parent",
+                ["tenant", "id"]
+            )
+            .derive()
+            .is_err()
+    );
+
+    // The legacy persistent layout retains written order. Versioned metadata
+    // uses the canonical pairs, while execution still follows their mapping.
+    let legacy =
+        db::persistent::Layout::unbound::<Root>(&db::membership::constraints::<Root>(), false)
+            .unwrap();
+    assert_eq!(
+        legacy.definition.constraints[0].columns,
+        ["tenant", "parent"]
+    );
+
+    block_on(async {
+        let root = tempdir().unwrap();
+        let target = Target::path(root.path().join("shop"));
+        let db = Database::<Root>::create(&target).await.unwrap();
+        let parent = prepare(&db, Parent::insert().values(Parent::layout().slots())).await;
+        let child = prepare(&db, Child::insert().values(Child::layout().slots())).await;
+        let mut tx = db.begin().await.unwrap();
+        let mut encoder = tx.encoder();
+        encoder
+            .write(parent.bind(Parent { tenant: 7, id: 42 }).unwrap())
+            .unwrap();
+        encoder
+            .write(
+                child
+                    .bind(Child {
+                        tenant: 7,
+                        parent: 42,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        tx.submit(encoder.finish()).await.unwrap();
+        tx.commit().await.unwrap();
+        drop(db);
+
+        let equivalent = Database::<Equivalent>::open(&target).await.unwrap();
+        assert_eq!(
+            read(
+                &equivalent,
+                Reordered::select((Reordered::tenant, Reordered::parent)),
+                ()
+            )
+            .await,
+            [(7, 42)]
+        );
+        let child = prepare(
+            &equivalent,
+            Reordered::insert().values(Reordered::layout().slots()),
+        )
+        .await;
+        let mut tx = equivalent.begin().await.unwrap();
+        let mut encoder = tx.encoder();
+        encoder
+            .write(
+                child
+                    .bind(Reordered {
+                        tenant: 42,
+                        parent: 7,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            tx.submit(encoder.finish()).await,
+            Err(db::SubmitError::Aborted(
+                ExecutionError::ForeignKeyViolation(_)
+            ))
+        ));
+    });
+}
+
+#[test]
+fn foreign_key_pairs_follow_column_renames_on_both_sides() {
+    #[derive(Table)]
+    struct Parent {
+        #[vitreon(primary_key)]
+        tenant: i64,
+        #[vitreon(primary_key)]
+        id: i64,
+    }
+
+    #[derive(Table)]
+    #[vitreon(foreign_key((tenant, parent), (Parent::tenant, Parent::id)))]
+    struct Child {
+        tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Table)]
+    struct NewParent {
+        #[vitreon(primary_key)]
+        tenant: i64,
+        #[vitreon(primary_key)]
+        z_id: i64,
+    }
+
+    #[derive(Table)]
+    #[vitreon(foreign_key((parent, a_tenant), (NewParent::z_id, NewParent::tenant)))]
+    struct NewChild {
+        a_tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Table)]
+    struct PlainChild {
+        a_tenant: i64,
+        parent: i64,
+    }
+
+    #[derive(Schema)]
+    struct Root {
+        parent: Parent,
+        child: Child,
+    }
+    #[derive(Schema)]
+    struct Renamed {
+        parent: NewParent,
+        child: NewChild,
+    }
+    #[derive(Schema)]
+    struct Plain {
+        parent: NewParent,
+        child: PlainChild,
+    }
+
+    let root = SchemaHistory::initial::<Root>(LINEAGE, 1).unwrap();
+    let root_lock = root.initialize_lock::<Root>().unwrap();
+    let renamed = Migration::after(root.clone(), 2)
+        .rename_column(Child::tenant, "a_tenant")
+        .rename_column(Parent::id, "z_id")
+        .finish::<Renamed>()
+        .unwrap();
+    let renamed_lock = renamed.update_lock::<Renamed>(&root_lock).unwrap();
+    let mounted =
+        SchemaHistory::from_lock(Box::leak(renamed_lock.clone().into_boxed_slice())).unwrap();
+    let plain = Migration::after(mounted, 3)
+        .drop_foreign_key(
+            "child",
+            ["parent", "a_tenant"],
+            "parent",
+            ["z_id", "tenant"],
+        )
+        .finish::<Plain>()
+        .unwrap();
+    plain.update_lock::<Plain>(&renamed_lock).unwrap();
+
+    // A self-reference can contain the renamed column on both sides of the
+    // same mapping, so both names must be changed before sorting its pairs.
+    #[derive(Table)]
+    #[vitreon(foreign_key((a,b), (Self::b,Self::a)))]
+    struct SelfRow {
+        #[vitreon(primary_key)]
+        a: i64,
+        #[vitreon(primary_key)]
+        b: i64,
+    }
+    #[derive(Table)]
+    #[vitreon(foreign_key((b,z), (Self::z,Self::b)))]
+    struct SelfRenamed {
+        #[vitreon(primary_key)]
+        z: i64,
+        #[vitreon(primary_key)]
+        b: i64,
+    }
+    #[derive(Schema)]
+    struct SelfRoot {
+        rows: SelfRow,
+    }
+    #[derive(Schema)]
+    struct SelfNext {
+        rows: SelfRenamed,
+    }
+    let self_root = SchemaHistory::initial::<SelfRoot>(LINEAGE, 1).unwrap();
+    let next = Migration::after(self_root.clone(), 2)
+        .rename_column(SelfRow::a, "z")
+        .finish::<SelfNext>()
+        .unwrap();
+    next.update_lock::<SelfNext>(&self_root.initialize_lock::<SelfRoot>().unwrap())
+        .unwrap();
+}
+
+#[test]
 fn historical_version_rejects_a_foreign_key_without_a_unique_target() {
     #[derive(Table)]
     struct Parent {
@@ -892,18 +1221,14 @@ fn historical_version_rejects_a_foreign_key_without_a_unique_target() {
     }
     #[derive(Table)]
     struct Child {
+        #[vitreon(references(Parent::id))]
         parent_id: Option<i64>,
     }
     #[derive(Schema)]
-    #[vitreon(constraints = foreign_key)]
     struct Root {
         parent: Parent,
         child: Child,
     }
-    fn foreign_key() -> Constraints {
-        Constraints::new().foreign_key("parent_exists", Child::parent_id, Parent::id)
-    }
-
     let history = SchemaHistory::initial::<Root>(LINEAGE, 1).unwrap();
     let parent = history.table("parent").unwrap();
     assert!(matches!(
@@ -915,7 +1240,7 @@ fn historical_version_rejects_a_foreign_key_without_a_unique_target() {
     ));
     assert!(
         Migration::after(history.clone(), 2)
-            .drop_constraint("parent_exists")
+            .drop_foreign_key("child", ["parent_id"], "parent", ["id"])
             .drop_historical_table(parent)
             .create_table::<UnkeyedParent>("parent")
             .derive()
@@ -923,11 +1248,11 @@ fn historical_version_rejects_a_foreign_key_without_a_unique_target() {
     );
     assert!(
         Migration::after(history, 2)
-            .drop_constraint("parent_exists")
+            .drop_foreign_key("child", ["parent_id"], "parent", ["id"])
             .drop_historical_table(parent)
             .create_table::<UnkeyedParent>("parent")
-            .add_unique("unique_parent", "parent", ["id"])
-            .add_foreign_key("parent_exists", "child", ["parent_id"], "parent", ["id"])
+            .add_unique("parent", ["id"])
+            .add_foreign_key("child", ["parent_id"], "parent", ["id"])
             .derive()
             .is_ok()
     );
@@ -939,7 +1264,7 @@ mod io_boundary {
     use std::io::{Read, Seek, SeekFrom, Write};
 
     #[derive(Schema)]
-    #[vitreon(constraints = constraints_v1, history = long_history)]
+    #[vitreon(history = long_history)]
     struct LongHistoryShop {
         stock: StockV1,
         facilities: Facility,
@@ -1031,8 +1356,11 @@ mod io_boundary {
         });
     }
 
-    async fn allocate<S: Schema>(db: &Database<S>) {
-        let prepared = prepare(db, Recreated::insert().generated_identity(Recreated::id)).await;
+    async fn allocate<S: Schema, I>(db: &Database<S>)
+    where
+        db::IdentityInsert<Recreated>: db::OperationFor<S, (), I>,
+    {
+        let prepared = prepare(db, Recreated::insert().generated_identity::<(), _>(())).await;
         let mut transaction = db.begin().await.unwrap();
         let mut encoder = transaction.encoder();
         let result = encoder.write(prepared.bind(()).unwrap()).unwrap();
@@ -1099,9 +1427,9 @@ mod io_boundary {
             });
             let prepared = prepare(
                 &db,
-                StockV1::insert()
-                    .generated_identity(StockV1::sku)
-                    .value(StockV1::available, ParamLayout::<i64>::new().slots()),
+                StockV1::insert().generated_identity(StockV1IdentityValues {
+                    available: ParamLayout::<i64>::new().slots(),
+                }),
             )
             .await;
             let mut transaction = db.begin().await.unwrap();

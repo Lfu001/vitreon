@@ -38,7 +38,9 @@ struct Name {
     name: String,
 }
 
-async fn rows(database: &Database<Shop>) -> Vec<(i64, String)> {
+async fn rows(
+    database: &Database<Shop, impl db::AccessMode, impl db::StorageMode>,
+) -> Vec<(i64, String)> {
     let read = database
         .prepare(&Pipeline::new(PipelineDescriptor {
             operation: Item::select((Item::id, Item::name)).order_by(Item::id.asc()),
@@ -59,16 +61,16 @@ async fn rows(database: &Database<Shop>) -> Vec<(i64, String)> {
 }
 
 async fn insert(
-    database: &Database<Shop>,
+    database: &Database<Shop, db::ReadWrite, impl db::StorageMode>,
     name: &str,
     commit: bool,
 ) -> Option<(i64, Option<db::RequestId>)> {
     let params = Name::layout();
     let write = database
         .prepare(&Pipeline::new(PipelineDescriptor {
-            operation: Item::insert()
-                .generated_identity(Item::id)
-                .value(Item::name, params.slots().name),
+            operation: Item::insert().generated_identity(ItemIdentityValues {
+                name: params.slots().name,
+            }),
             params,
         }))
         .await
@@ -298,7 +300,7 @@ fn child(test: &str, sandbox: &Path) -> Command {
         .args([
             "--ignored",
             "--exact",
-            &format!("placement::{test}"),
+            &format!("engine_tests::placement::{test}"),
             "--nocapture",
         ])
         .env("VITREON_PLACEMENT_TEST_ROOT", sandbox);
@@ -328,11 +330,11 @@ fn one_process_owns_the_database_until_the_last_handle_or_transaction_closes() {
             }
             line.clear();
         }
-        for result in [
-            Database::<Shop>::open(&target).await,
-            Database::<Shop>::open_read_only(&target).await,
+        for error in [
+            Database::<Shop>::open(&target).await.err(),
+            Database::<Shop>::open_read_only(&target).await.err(),
         ] {
-            let error = result.err().unwrap();
+            let error = error.unwrap();
             assert!(matches!(error, OpenError::Storage(StorageError::InUse)));
             assert!(error.to_string().contains("Close its current owner"));
         }
