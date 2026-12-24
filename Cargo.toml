@@ -8,14 +8,15 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/Lfu001/vitreon"
-publish = false
+publish = ["crates-io"]
 
 [workspace.dependencies]
-vitreon-derive = { version = "=0.1.0", path = "crates/vitreon-derive" }
-vitreon-storage = { version = "=0.1.0", path = "crates/vitreon-storage" }
+vitreon-derive = { version = "=0.1.0-alpha.1", path = "crates/vitreon-derive" }
+vitreon-storage = { version = "=0.1.0-alpha.1", path = "crates/vitreon-storage" }
 
 blake3 = "1.8"
 futures = { version = "0.3", default-features = false }

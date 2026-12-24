@@ -10,6 +10,8 @@ cargo package --locked --workspace --exclude vitreon-acceptance-tests \
 for name in vitreon vitreon-derive vitreon-storage; do
     mkdir "$tmp/$name"
     tar -xf "$tmp/package/$name-"[0-9]*.crate -C "$tmp/$name" --strip-components 1
+    cmp LICENSE-APACHE "$tmp/$name/LICENSE-APACHE"
+    cmp LICENSE-MIT "$tmp/$name/LICENSE-MIT"
 done
 cmp README.md "$tmp/vitreon/README.md"
 

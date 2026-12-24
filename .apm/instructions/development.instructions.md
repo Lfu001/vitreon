@@ -7,7 +7,7 @@ applyTo: "**"
 
 Use `coordinate-vitreon` when leading work across agents, `implement-vitreon` for implementation and `review-vitreon` for independent review. See `docs/development/harness.md` for APM sources and client setup.
 
-Read current contracts in Rust types, Rustdoc and acceptance tests. Generate the API reference from Rustdoc. Use `docs/development/requirements.md` to trace completed requirements to tests and reviewed commits. Consult historical designs only for assigned sections or earlier decisions.
+Read current contracts in Rust types, Rustdoc and acceptance tests. Generate the API reference from Rustdoc. Use `docs/development/requirements.md` to trace completed requirements to tests and implementation PRs.
 
 ## Vitreon collaboration
 

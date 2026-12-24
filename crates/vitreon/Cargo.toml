@@ -2,6 +2,7 @@
 name = "vitreon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "An embedded relational database with typed Rust queries and serializable transactions"
 repository.workspace = true
 publish.workspace = true

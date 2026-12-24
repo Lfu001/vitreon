@@ -7,7 +7,7 @@ description: Review a Vitreon diff and delegate candidate verification to an ind
 
 ## Review the candidate
 
-Read the pinned assignment blob and compare its base with the candidate SHA. For product changes, pass each assigned specification selector to `node scripts/read-spec.mjs`. Follow a source reference if the assigned section leaves a relevant question open. Read code from the pinned commits and use a clean checkout of the candidate for tests. The reviewer and verifier work in separate sessions, independent of the implementer, with the candidate unchanged throughout review.
+Read the pinned assignment blob and compare its base with the candidate SHA. Read the assigned repository sections and use the [requirement index](../../../docs/development/requirements.md) to locate the affected contracts and tests. Read code from the pinned commits and use a clean checkout of the candidate for tests. The reviewer and verifier work in separate sessions, independent of the implementer, with the candidate unchanged throughout review.
 
 ## Find candidates
 

@@ -8,12 +8,17 @@ Rust checks schema declarations and query structure at compile time, including t
 
 ## Get started
 
-Vitreon has not yet been released on crates.io. Once it is available, create a project and add Vitreon and the `futures` executor.
+> [!WARNING]
+> Vitreon is in alpha. APIs and the on-disk format may change between versions. Use disposable data for evaluation.
+>
+> Currently, only macOS and Linux are supported.
+
+Create a new project and add Vitreon.
 
 ```sh
 cargo new --bin shop
 cd shop
-cargo add vitreon futures@0.3
+cargo add vitreon@=0.1.0-alpha.1 futures@0.3
 ```
 
 Replace `src/main.rs` with this program. It creates the stock table and prepares a query for items with fewer than five units available.
@@ -63,3 +68,9 @@ Persistent storage requires a local filesystem with atomic replacement and effec
 ## Learn more
 
 Browse the [documentation source](https://github.com/Lfu001/vitreon-website) or explore the [example applications](https://github.com/Lfu001/vitreon-examples).
+
+Use [GitHub Issues](https://github.com/Lfu001/vitreon/issues) for bug reports and suggestions. We accept external feedback through issues only.
+
+## License
+
+Use Vitreon under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your choice.

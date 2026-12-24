@@ -1,0 +1,61 @@
+name: Alpha releases
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the squash-merged release PR on main
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: github.event_name == 'push' && github.repository == 'Lfu001/vitreon' && vars.RELEASE_PLZ_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency: release-pr
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+          version: '0.5.0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    # Only the owner can start or rerun a release from protected main.
+    if: github.event_name == 'workflow_dispatch' && vars.RELEASE_PLZ_ENABLED == 'true' &&
+      github.repository == 'Lfu001/vitreon' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.actor_id == github.repository_owner_id && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    concurrency: publish-alpha
+    environment: crates-io
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check the approved commit, CI and alpha versions
+        run: sh scripts/check-release.sh
+        env:
+          APPROVED_SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+          version: '0.5.0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

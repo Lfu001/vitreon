@@ -6,7 +6,7 @@ Write a JSON object for the task you are dispatching.
 | --- | --- |
 | `baseSha` | Full SHA of the comparison base commit. |
 | `requirementIds` | Nonempty array of IDs for the assigned requirements. |
-| `sections` | Array of assigned `source#section` selectors. Use an empty array when the task requires no frozen specification sections. |
+| `sections` | List relevant sections from the checkout, such as `docs/development/requirements.md#vt-10-release-compatibility`. Use an empty array when no section applies. |
 | `acceptance` | Nonempty array of objects with a unique string `id` and an observable `expectation` for each check. |
 | `codexReview` | Optional object with `model` and `effort` strings. Include it when setting a Codex reviewer override. |
 

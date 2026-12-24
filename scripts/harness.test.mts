@@ -129,12 +129,12 @@ test('both clients receive the standalone development rules', () => {
   assert.equal(read('.agents/rules/development.md').trim(), '---\ntrigger: always_on\n---\n\n' + body);
 });
 
-test('historical selectors remain discoverable without fetching history', () => {
-  const run = (arg: string) => spawnSync(process.execPath, ['scripts/read-spec.mjs', arg], { cwd: repo, encoding: 'utf8' });
-  const list = run('--list');
-  assert.equal(list.status, 0, list.stderr);
-  for (const section of ['atlas#durability', 'api#errors', 'handoff#storage-evidence']) {
-    assert.ok(list.stdout.split('\n').includes(section));
+test('the requirement index links each initial requirement to local tests', () => {
+  const rows = read('docs/development/requirements.md').split('\n').filter(line => line.startsWith('| VT-'));
+  for (let id = 1; id <= 10; id++) {
+    const label = 'VT-' + String(id).padStart(2, '0');
+    const row = rows.find(line => line.startsWith('| ' + label + ' '));
+    assert.ok(row, label);
+    assert.match(row, /\(\.\.\/\.\.\/crates\/(?:vitreon-acceptance-tests\/tests|vitreon\/src\/engine_tests)\/[^)]+\.rs\)/, label);
   }
-  assert.match(run('atlas#unknown').stderr, /Unknown section/);
 });

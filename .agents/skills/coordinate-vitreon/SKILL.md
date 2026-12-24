@@ -5,7 +5,7 @@ description: Coordinate Vitreon work across agents. Use when asked to own task s
 
 # Coordinate Vitreon work
 
-Use the [requirement index](../../../docs/development/requirements.md) for completed work and regression coverage. Select new tasks from current requests and dependencies. Ask workers to inspect the repository when a technical dependency or the implementation state is unclear. Give each task its requirement IDs, approved section selectors, prerequisites, editing scope, and observable acceptance criteria. Assign separate worktrees to independent changes and serialize edits to shared files.
+Use the [requirement index](../../../docs/development/requirements.md) for completed work and regression coverage. Select new tasks from current requests and dependencies. Ask workers to inspect the repository when a technical dependency or the implementation state is unclear. Give each task its requirement IDs, relevant repository paths and sections, prerequisites, editing scope, and observable acceptance criteria. Assign separate worktrees to independent changes and serialize edits to shared files.
 
 For implementation, use a built-in subagent or a separate session. In the assignment, instruct the implementer to read `implement-vitreon` before starting.
 

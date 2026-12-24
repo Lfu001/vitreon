@@ -23,7 +23,7 @@ function fixture(t) {
   const assignment = {
     baseSha,
     requirementIds: ['VT-03'],
-    sections: ['atlas#transactions'],
+    sections: ['crates/vitreon/src/transaction/scoped.rs'],
     acceptance: [{ id: 'retry', expectation: 'Check the retry behavior.' }],
     codexReview: { model: 'gpt-6.2-sol', effort: 'high' },
   };

@@ -1,0 +1,23 @@
+[workspace]
+release = false
+release_always = false
+git_release_type = "pre"
+git_release_enable = false
+changelog_update = false
+
+[[package]]
+name = "vitreon"
+release = true
+git_release_enable = true
+git_tag_name = "v{{ version }}"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["vitreon-derive", "vitreon-storage"]
+
+[[package]]
+name = "vitreon-derive"
+release = true
+
+[[package]]
+name = "vitreon-storage"
+release = true
