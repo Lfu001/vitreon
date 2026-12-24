@@ -10,10 +10,12 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+repository = "https://github.com/Lfu001/vitreon"
+publish = false
 
 [workspace.dependencies]
-vitreon-derive = { path = "crates/vitreon-derive" }
-vitreon-storage = { path = "crates/vitreon-storage" }
+vitreon-derive = { version = "=0.1.0", path = "crates/vitreon-derive" }
+vitreon-storage = { version = "=0.1.0", path = "crates/vitreon-storage" }
 
 blake3 = "1.8"
 futures = { version = "0.3", default-features = false }

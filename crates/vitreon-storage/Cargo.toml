@@ -2,7 +2,9 @@
 name = "vitreon-storage"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "Persistent snapshot storage for Vitreon"
+repository.workspace = true
+publish.workspace = true
 
 [features]
 fault-injection = []

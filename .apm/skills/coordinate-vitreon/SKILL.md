@@ -5,11 +5,9 @@ description: Coordinate Vitreon work across agents. Use when asked to own task s
 
 # Coordinate Vitreon work
 
-When selecting product work, use the [requirement index](../../../docs/development/requirements.md) to choose the next tasks from the current state, dependencies, and user priorities. Ask workers to inspect the repository when a technical dependency or the implementation state is unclear. Give each task its requirement IDs, approved section selectors, prerequisites, editing scope, and observable acceptance criteria. Assign separate worktrees to independent changes and serialize edits to shared files.
+Use the [requirement index](../../../docs/development/requirements.md) for completed work and regression coverage. Select new tasks from current requests and dependencies. Ask workers to inspect the repository when a technical dependency or the implementation state is unclear. Give each task its requirement IDs, approved section selectors, prerequisites, editing scope, and observable acceptance criteria. Assign separate worktrees to independent changes and serialize edits to shared files.
 
-For implementation, use a built-in subagent or a separate session. In the assignment, instruct the implementer to read `implement-vitreon` before starting. Choose its model and effort using the [dispatch guide](../../../docs/development/model-selection.md).
-
-When assigning work to Antigravity, use the `dispatch-antigravity` skill to start or resume its session.
+For implementation, use a built-in subagent or a separate session. In the assignment, instruct the implementer to read `implement-vitreon` before starting.
 
 ## Stay in the coordination role
 

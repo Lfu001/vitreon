@@ -1,6 +1,6 @@
 # Maintain the public contract
 
-Start with the [requirement index](requirements.md) to find the Rust types, Rustdoc and public acceptance tests for each behavior. Generate the [API reference](../../README.md#browse-the-api) from Rustdoc. The Cargo workspace builds and tests without the historical design files.
+Start with the [requirement index](requirements.md) to find the Rust types, Rustdoc and public acceptance tests for each behavior. The Cargo workspace builds and tests without the historical design files.
 
 When changing a contract, update its types, signatures, errors and Rustdoc together. Exercise the public API from the acceptance crate and preserve useful counterexamples as regression tests. Record the reviewed candidate and tests in the index. Keep unverified conditions explicit.
 
@@ -30,3 +30,7 @@ Follow a historical reference only if the assigned section leaves a question ope
 ```sh
 git show c11b96af439ebf727f42e7a57e5df402c6680801:scratchpad/vitreon-design/DESIGN-HISTORY.md
 ```
+
+## Check the packaged API
+
+Run `sh scripts/check-packages.sh` from a clean checkout to test the README and Rustdoc against the packaged crates. The check resolves internal dependencies from the extracted archives. Verify registry resolution separately before publishing.

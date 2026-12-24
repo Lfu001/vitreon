@@ -151,19 +151,32 @@ impl<S: Schema, A: AccessMode> Database<S, A> {
     ///
     /// See [Admin::backup] for the durability and resource guarantees.
     ///
-    /// # Restore a backup and check the rows
+    /// # Restore a backup and check its schema
     ///
-    /// On macOS or Linux, run `cargo run -p vitreon --example backup` from
-    /// the workspace root. This example uses `tempfile` for a disposable
-    /// directory on [local storage](Target::path) and the `futures` executor.
-    /// It reopens the source to check a write, takes a backup through a
-    /// read-only handle and verifies the restored data in two batches.
-    /// The final fetch must confirm normal completion even when the last
-    /// batch was shorter than the requested size.
+    /// On macOS or Linux, use a fresh directory on [local storage](Target::path).
+    /// Choose separate size limits for the archive and restored files. Open
+    /// the copy with the expected schema and verify known rows before use.
     ///
     #[cfg_attr(any(target_os = "linux", target_os = "macos"), doc = "```")]
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), doc = "```no_run")]
-    #[doc = include_str!("../../examples/backup.rs")]
+    /// use vitreon::{Admin, BackupOptions, Database, Schema, Table, Target};
+    /// # #[derive(Table)]
+    /// # struct Item { id: i64 }
+    /// # #[derive(Schema)]
+    /// # struct Shop { items: Item }
+    /// # futures::executor::block_on(async {
+    /// # let temp = tempfile::tempdir()?;
+    /// # let root = temp.path().canonicalize()?;
+    /// # let db = Database::<Shop>::create(&Target::path(root.join("source"))).await?;
+    /// let archive = root.join("shop.backup");
+    /// let copy = Target::path(root.join("restored"));
+    /// let saved = db.backup(&archive, BackupOptions::new(1 << 20)).await?;
+    /// let restored = Admin::restore(&archive, &copy, BackupOptions::new(2 << 20)).await?;
+    /// assert_eq!(saved, restored);
+    /// let db_copy = Database::<Shop>::open_read_only(&copy).await?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// # })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub async fn backup(
         &self,

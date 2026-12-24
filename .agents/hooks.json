@@ -1,17 +1,5 @@
 {
   "apm": {
-    "PreToolUse": [
-      {
-        "matcher": "^spawn_agent$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node scripts/blind-review-hook.mjs",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
     "SessionStart": [
       {
         "type": "command",

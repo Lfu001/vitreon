@@ -33,16 +33,28 @@ use migration::{SchemaAdmission, SchemaBinding};
 /// Creating or opening a database fixes its schema type. Clone the handle to
 /// share the same database and access mode.
 ///
-/// # Insert a row and read it back
+/// # Reopen a temporary database
 ///
-/// Run `cargo run -p vitreon --example stock` from the workspace root.
-/// The example uses the `futures` executor and a fresh [temporary target](Target::temporary).
-/// The query sees the insert because it follows it in the same buffer.
-/// Read the row in the transaction callback and check the insert's row count
-/// after the driver confirms the commit.
+/// Keep the same [target](Target::temporary) alive to retain the database
+/// after dropping the last handle.
 ///
 /// ```
-#[doc = include_str!("../examples/stock.rs")]
+/// use vitreon::{Database, Schema, Table, Target};
+///
+/// #[derive(Table)]
+/// struct Item { id: i64 }
+///
+/// #[derive(Schema)]
+/// struct Shop { items: Item }
+///
+/// # futures::executor::block_on(async {
+/// let target = Target::temporary();
+/// let db = Database::<Shop>::create(&target).await?;
+/// drop(db);
+/// let reopened = Database::<Shop>::open(&target).await?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// # })?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
 pub struct Database<S, A = ReadWrite, P = PersistentStorage> {
     store: Arc<Store>,

@@ -1,78 +1,47 @@
-//! Embedded relational operations with typed Rust schemas, parameters, and results.
+//! Embedded relational database with typed Rust schemas, parameters and results.
 //!
-//! # Choose a workflow
+//! # Core types
 //!
-//! - [Insert a row and read it back](Database) in a temporary database.
-//! - [Read results in batches](Commands::read_batched) with a work limit.
-//! - [Resolve a lost write response](Database::request_status) before retrying.
-//! - [Migrate an open database](Admin) through a verified [SchemaHistory].
-//! - [Back up a database and check restored rows](Database::backup).
+//! | API | Contract |
+//! | --- | --- |
+//! | [`Target`], [`Database`] | A target determines the database's location and lifetime. A handle fixes its schema, access mode and storage mode. |
+//! | [`Table`], [`Schema`] | Each table declares its columns and constraints. A schema groups tables. |
+//! | [`Query`], [`Projection`] | The selected columns and expressions determine the row type. Nullable columns use `Option<T>`. |
+//! | [`Pipeline`], [`Prepared`], [`Bound`] | A pipeline describes one operation and its inputs. Preparation checks the live database. Binding captures values for one execution. |
+//! | [`Commands`], [`Tx`] | Commands execute in order inside [`Database::transaction`]. Read tickets stay in the callback. [`Committed`] carries selected write outputs after commit. |
+//! | [`BatchedRows`], [`StreamOptions`] | [`BatchedRows::try_next_batch`] signals normal completion with `Ok(None)`. [`BatchedRows::try_collect`] requires normal completion. |
+//! | [`Admin`], [`SchemaHistory`] | Administrative operations include explicit schema migrations, storage upgrades, backups and restores. |
 //!
-//! # Run a transaction
+//! # Schema and query validity
 //!
-//! Define a schema with [`Schema`], assemble a [`Pipeline`] and prepare it on a
-//! [`Database`]. Bind input values, record the bound operations with
-//! [`Commands`] or [`commands!`], and submit the list through [`Tx`] inside
-//! [`Database::transaction`]. Use the read tickets inside the callback. A
-//! successful callback requests commit and the driver returns the selected
-//! write outputs after commit. [`Commands::write_if`] uses a typed query to
-//! conditionally execute a write within the same attempt.
+//! Rust checks schema declarations and the structure of each typed operation,
+//! including table membership, column scope and the parameter layout.
+//! Opening a database still checks the stored schema. Values and database
+//! state can cause runtime errors such as division by zero or duplicate keys.
 //!
-//! Record a read with [`Commands::read_batched`] and [`StreamOptions`]
-//! to limit work and fetch rows incrementally. [`BatchedRows::try_next_batch`]
-//! yields batches until explicit normal completion or a terminal error.
-//! [`BatchedRows::try_collect`] requires normal completion before returning the
-//! accumulated rows. [`Batch::try_from_iter`] limits the input to one
-//! atomic batch insert or upsert.
+//! # Transaction semantics
 //!
-//! # Conflicts and locks
+//! Transactions are serializable. Dependencies include whole tables, even
+//! for empty reads, [indexed lookups](Query::lookup) and foreign key checks.
+//! A conflict can replay the same inputs on a fresh snapshot under the
+//! [`RetryPolicy`]. Once a readback stream opens, the application owns any retry.
+//! An expression or constraint failure aborts the transaction, including
+//! earlier writes. [`Select::for_update`] acquires row locks.
+//! [`InsertBuilder::generated_identity`] reuses a reserved key across attempts.
+//! Aborts can leave gaps.
 //!
-//! Transactions are serializable. A conflicting attempt can be retried with
-//! the same inputs against a fresh snapshot according to the [`RetryPolicy`].
-//! After successfully opening either kind of readback stream, the application
-//! owns any retry.
-//! Databases validate dependencies at table granularity, including
-//! empty reads, [indexed lookups](Query::lookup), and both sides of foreign
-//! keys. A change elsewhere in a table on which the transaction depends can
-//! cause it to retry.
+//! # Persistent storage
 //!
-//! [`Select::for_update`] acquires row locks for transactions that need to
-//! coordinate competing updates. [`InsertBuilder::generated_identity`]
-//! reserves a primary key once per executed command and reuses it across
-//! attempts. Aborted transactions can leave gaps in the generated keys.
+//! Under the [operating conditions](Target::path), committed writes survive
+//! abnormal shutdown, including power loss. Each commit that writes data
+//! publishes a complete database image. A lost response leaves the outcome
+//! uncertain until [`Database::request_status`] resolves the original [`RequestId`].
 //!
-//! # Persistent storage and recovery
+//! A clean open verifies publication metadata and the catalog. Reads verify
+//! the pages and rows they access. Detected [corruption](StorageError::Corruption)
+//! stops the store without falling back to an earlier snapshot.
 //!
-//! Pass the result of [Target::path] to [Database::create] or [Database::open] on
-//! supported local storage. A successful write commit survives an abnormal
-//! process or system shutdown, including power loss under the target's
-//! operating conditions. Save the transaction's [RequestId] inside the callback
-//! if the response could be lost. If the outcome is unknown, check
-//! [Database::request_status] before repeating a request. A read-only open
-//! reports when write recovery is needed.
-//!
-//! A clean open checks publication metadata and the catalog. Reads verify
-//! the pages and rows they access. If a read detects [corruption](StorageError::Corruption),
-//! the store stops. Preserve the files for diagnosis. Vitreon does not
-//! silently fall back to a previous snapshot. A write commit publishes a
-//! complete database image, so memory and write volume grow with database size.
-//!
-//! # Query and modify rows
-//!
-//! Queries use Rust's `Option<T>` for nullable columns and choose a null order
-//! for each nullable sort term. Use an explicit sort and enough tie-breakers
-//! for reproducible pages.
-//!
-//! Import [`table::TableOperations`] to use `query()`, `delete()`, and
-//! `upsert()`. Use `query()` to join sources or form groups before selecting
-//! a result.
-//! Join predicates use [`InnerJoin`] to reference both inputs. In an outer join,
-//! select columns through the corresponding join type to receive `Option<T>`
-//! for a side that may be absent. Use [`Group`] for group keys and aggregates.
-//!
-//! An insert, update, delete, or upsert validates its completed set of changes.
-//! A failed expression or constraint aborts the transaction, including earlier
-//! submitted writes. Declare each constraint on its owning [`Table`].
+//! # Typed query
 //!
 //! This pipeline selects the first 20 items below a threshold. A missing
 //! quantity makes the comparison unknown, so the filter excludes that row.

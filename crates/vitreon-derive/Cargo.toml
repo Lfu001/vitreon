@@ -2,6 +2,9 @@
 name = "vitreon-derive"
 version.workspace = true
 edition.workspace = true
+description = "Derive macros for Vitreon's typed schemas, tables and parameters"
+repository.workspace = true
+publish.workspace = true
 
 [lib]
 proc-macro = true

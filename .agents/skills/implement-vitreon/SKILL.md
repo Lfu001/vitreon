@@ -5,7 +5,7 @@ description: Implement or hand off approved Vitreon requirements and acceptance 
 
 # Implement approved Vitreon requirements
 
-Use `git cat-file blob` with the assignment blob ID supplied by the coordinator. For product changes, pass each assigned specification selector to `node scripts/read-spec.mjs`. Follow a source reference if the assigned section leaves a relevant question open. When moving a requirement out of the scratchpad, use [the migration guide](../../../docs/development/implementation.md).
+Use `git cat-file blob` with the assignment blob ID supplied by the coordinator. For product changes, pass each assigned specification selector to `node scripts/read-spec.mjs`. Follow a source reference if the assigned section leaves a relevant question open. When changing a public contract, use [the maintenance guide](../../../docs/development/implementation.md).
 
 Use the assigned worktree and editing scope. Preserve concurrent changes and exercise the designated public entry points.
 

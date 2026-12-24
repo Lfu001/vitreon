@@ -13,7 +13,7 @@ Read the pinned assignment blob and compare its base with the candidate SHA. For
 
 Find candidates yourself. Read the diff and relevant surrounding code, callers, callees, tests, and removed behavior. Cover normal, boundary, error, and concurrency paths. Record which requirements and paths you checked and make a focused pass over any gaps. Give each distinct failure scenario an ID, path and line, requirement or invariant, trigger, and suspected effect.
 
-If you find candidates, dispatch an independent verifier privately with the assignment blob ID, candidate SHA, and every candidate. Choose its model and effort using the [dispatch guide](../../../docs/development/model-selection.md). Give it the path to [the verifier instructions](references/verify.md) within the deployed skill directory and ask it to return verdicts to you. Keep intermediate reports within the review. If you cannot launch an independent verifier, report the review as blocked.
+If you find candidates, dispatch an independent verifier privately with the assignment blob ID, candidate SHA, and every candidate. Give it the path to [the verifier instructions](references/verify.md) within the deployed skill directory and ask it to return verdicts to you. Keep intermediate reports within the review. If you cannot launch an independent verifier, report the review as blocked.
 
 ## Route the result
 

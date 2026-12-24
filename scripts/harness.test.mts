@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 const repo = new URL('../', import.meta.url);
-const read = (path) => readFileSync(new URL(path, repo), 'utf8');
-const markdownFiles = (directory) => globSync('**/*.md', { cwd: new URL(directory, repo) }).sort();
+const read = (path: string) => readFileSync(new URL(path, repo), 'utf8');
+const markdownFiles = (directory: string) => globSync('**/*.md', { cwd: new URL(directory, repo) }).sort();
 
 test('both client configurations call the shared startup hook', () => {
   const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.SessionStart[0].hooks;
@@ -49,7 +49,7 @@ test('the review selector requires every verdict and publishes only confirmed fi
   };
   const verdicts = [confirmed, unverified, refuted];
   const candidateIds = verdicts.map(({ id }) => id);
-  const run = (results) => spawnSync(process.execPath, ['scripts/select-review-findings.mjs'], {
+  const run = (results: typeof verdicts) => spawnSync(process.execPath, ['scripts/select-review-findings.mjs'], {
     cwd: repo, input: JSON.stringify({ headSha, candidateIds, verdicts: results }), encoding: 'utf8',
   });
 
@@ -61,7 +61,7 @@ test('the review selector requires every verdict and publishes only confirmed fi
     [[...verdicts, confirmed], /duplicate verdict/],
     [[{ ...confirmed, headSha: 'b'.repeat(40) }, unverified, refuted], /matching commit/],
     [[{ ...confirmed, evidence: ' ' }, unverified, refuted], /and evidence/],
-  ]) {
+  ] satisfies [typeof verdicts, RegExp][]) {
     const error = run(results);
     assert.equal(error.status, 1);
     assert.equal(error.stdout, '');
@@ -76,7 +76,7 @@ test('the handoff hook reports presence without returning the handoff contents',
   const script = join(root, 'scripts', 'resume-work.mjs');
   copyFileSync(new URL('scripts/resume-work.mjs', repo), script);
 
-  const run = (event) => execFileSync(process.execPath, [script], {
+  const run = (event: typeof codex | typeof antigravity) => execFileSync(process.execPath, [script], {
     input: JSON.stringify(event), encoding: 'utf8',
   });
 
@@ -94,8 +94,8 @@ test('the handoff hook reports presence without returning the handoff contents',
   assert.equal(antigravityOutput.systemMessage, codexOutput.additionalContext);
 });
 
-function hasAnchor(text, fragment) {
-  const heading = (title) => title.trim().toLowerCase()
+function hasAnchor(text: string, fragment: string) {
+  const heading = (title: string) => title.trim().toLowerCase()
     .replace(/[^\p{L}\p{N}\s_-]/gu, '')
     .replace(/\s/g, '-');
 
@@ -121,4 +121,20 @@ test('local links in the active harness guidance resolve', () => {
       }
     }
   }
+});
+
+test('both clients receive the standalone development rules', () => {
+  const body = read('.apm/instructions/development.instructions.md').split('\n---\n')[1].trim();
+  assert.ok(body && read('AGENTS.md').includes(body));
+  assert.equal(read('.agents/rules/development.md').trim(), '---\ntrigger: always_on\n---\n\n' + body);
+});
+
+test('historical selectors remain discoverable without fetching history', () => {
+  const run = (arg: string) => spawnSync(process.execPath, ['scripts/read-spec.mjs', arg], { cwd: repo, encoding: 'utf8' });
+  const list = run('--list');
+  assert.equal(list.status, 0, list.stderr);
+  for (const section of ['atlas#durability', 'api#errors', 'handoff#storage-evidence']) {
+    assert.ok(list.stdout.split('\n').includes(section));
+  }
+  assert.match(run('atlas#unknown').stderr, /Unknown section/);
 });
