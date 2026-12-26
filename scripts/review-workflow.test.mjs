@@ -127,7 +127,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
   const pull = {
     state: 'open', draft: false,
     base: { ref: 'main', sha: newerSha, repo },
-    head: { ref: 'codex/feature', sha: headSha, repo },
+    head: { ref: 'feature', sha: headSha, repo },
   };
   const integrate = (command, overrides, receipt = 'receipt.json') => run(
     'review-gate.mjs', [command, assignmentBlob, headSha, receipt, '123'],
@@ -171,6 +171,8 @@ if (args[0] === 'pr' && args[1] === 'view') {
     { draft: true }, { state: 'closed' },
     { head: { ...pull.head, sha: newerSha } },
     { head: { ...pull.head, ref: 'release-plz-main' } },
+    { head: { ...pull.head, ref: 'mergify/merge-queue/main/pr-123' } },
+    { head: { ...pull.head, ref: '' } },
     { head: { ...pull.head, repo: { full_name: 'other/vitreon' } } },
     { base: { ...pull.base, repo: { full_name: 'other/vitreon' } } },
     { base: { ...pull.base, ref: 'other' } },
@@ -182,8 +184,10 @@ if (args[0] === 'pr' && args[1] === 'view') {
   assert.doesNotMatch(readFileSync(log, 'utf8'), /@mergifyio/);
 
   // The reviewed head can queue after main advances, but cannot merge directly.
-  const queued = queue({});
-  assert.equal(queued.status, 0, queued.stderr);
+  for (const ref of ['feature', 'feature/catalog', 'automation/fix-index']) {
+    const queued = queue({ TEST_PULL: JSON.stringify({ ...pull, head: { ...pull.head, ref } }) });
+    assert.equal(queued.status, 0, queued.stderr);
+  }
   const writes = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).slice(-2);
   assert.deepEqual(writes, [
     ['api', `repos/Lfu001/vitreon/statuses/${headSha}`, '--method', 'POST',

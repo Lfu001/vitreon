@@ -53,9 +53,10 @@ function requestQueue(pr, headSha) {
   const current = githubJson('api', `repos/{owner}/{repo}/pulls/${pr}`);
   if (current.state !== 'open' || current.draft !== false ||
       current.base.repo.full_name !== repo || current.base.ref !== 'main' ||
-      current.head.repo?.full_name !== repo || !current.head.ref.startsWith('codex/') ||
+      current.head.repo?.full_name !== repo || !hasText(current.head.ref) ||
+      current.head.ref.startsWith('release-plz-') || current.head.ref.startsWith('mergify/merge-queue/') ||
       current.head.sha !== headSha || githubJson('api', 'user').login !== 'Lfu001') {
-    throw new Error('Only the owner can queue a reviewed, ready codex/ PR targeting Lfu001/vitreon main.');
+    throw new Error('The owner can queue a reviewed, ready PR within Lfu001/vitreon targeting main. Release and queue branches are reserved.');
   }
 
   // The command restriction reads the status on the current head, even if

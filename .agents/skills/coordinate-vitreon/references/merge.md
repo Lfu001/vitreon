@@ -4,7 +4,7 @@ Run the gate from a trusted checkout that has the assignment blob and both commi
 
 ## Queue an ordinary change
 
-After [queue setup](../../../../docs/development/harness.md#configure-the-merge-queue), authenticate GitHub CLI as the repository owner with Actions read, commit status write and PR comment access. Use the gate only after approval to integrate.
+Queue approved PRs targeting `main` from the same repository. Leave `release-plz-*` and `mergify/merge-queue/*` to their respective tools. Authenticate GitHub CLI as the repository owner with Actions read, commit status write and PR comment access.
 
 ```sh
 node scripts/review-gate.mjs queue "$assignment_blob" "$head_sha" "$receipt_path" "$pr_number"

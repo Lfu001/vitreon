@@ -15,7 +15,7 @@ test('queue pushes trigger the same CI as main while releases stay on main', () 
   const triggers = (ref: string) => branches.some(pattern => matchesGlob(ref, pattern));
   assert.ok(triggers('main'));
   assert.ok(triggers('mergify/merge-queue/main/pr-42'));
-  assert.ok(!triggers('codex/feature'));
+  assert.ok(!triggers('feature/change'));
   assert.match(ci, /^  pull_request:$/m);
   for (const job of ['harness', 'rust']) {
     assert.ok(ci.includes(`  ${job}:\n    name: ${job}\n`));
@@ -28,6 +28,8 @@ test('queue entry rechecks review and accepts only bot pushes as integration bui
   const rules = read('.mergify.yml');
   const [commands, queue] = rules.split('queue_rules:');
   assert.match(commands, /check-success = vitreon-review/);
+  const branchFilters = queue.split('\n').map(line => line.trim()).filter(line => /^- -?head /.test(line));
+  assert.deepEqual(branchFilters, ['- -head ~= ^release-plz-', '- -head ~= ^mergify/merge-queue/']);
   assert.match(queue, /- or:\n\s+- check-success = vitreon-review\n\s+- check-success = @github-actions\/queue-source/);
   const job = read('.github/workflows/ci.yml').split('  queue-source:\n')[1].split('\n  harness:')[0];
   assert.ok(job.includes("github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mergify/merge-queue/') && github.event.deleted == false"));

@@ -20,7 +20,8 @@ queue_rules:
       - repository-full-name = Lfu001/vitreon
       - head-repo-full-name = Lfu001/vitreon
       - base = main
-      - head ~= ^codex/
+      - -head ~= ^release-plz-
+      - -head ~= ^mergify/merge-queue/
       - -draft
       # Recheck the current PR head after any wait. On the integration commit
       # the same rule requires a push from Mergify to its queue branch.
