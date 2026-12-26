@@ -3,7 +3,7 @@ merge_queue:
   max_parallel_checks: 2
   queue_controls_comment: false
 
-# Only the reviewed PR has this status. Temporary integration PRs run CI only.
+# Only the reviewed PR has this status. Temporary integration branches run CI only.
 commands_restrictions:
   queue: &reviewed
     conditions:

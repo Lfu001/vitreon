@@ -49,7 +49,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:870ee060717db633d08d4c17b9f9f4e0bf1c6847062b0763b404d8347e20d1b9
+  content_hash: sha256:6a8551767eea6037bd29729ecdcb7599287e9e3540bed8dec8d3e56fef321147
 - kind: project-relative
   target: antigravity
   value: .agents/skills/implement-vitreon
@@ -130,7 +130,7 @@ local_deployed_file_hashes:
   .agents/rules/development.md: sha256:284301ab82b65b9ffc98dd7620a4e6842a44ee136d9ad6fbb84ffa1872299c99
   .agents/skills/coordinate-vitreon/SKILL.md: sha256:f95e886cf22dac692ca50cb4b54d367bf46a8fb5a7c5122abe34a2a9355ced5f
   .agents/skills/coordinate-vitreon/references/assignment.md: sha256:150d205b541bc4c0a5f131e80c1a0bd2174432c778780a625c1c504687c1fa11
-  .agents/skills/coordinate-vitreon/references/merge.md: sha256:870ee060717db633d08d4c17b9f9f4e0bf1c6847062b0763b404d8347e20d1b9
+  .agents/skills/coordinate-vitreon/references/merge.md: sha256:6a8551767eea6037bd29729ecdcb7599287e9e3540bed8dec8d3e56fef321147
   .agents/skills/implement-vitreon/SKILL.md: sha256:ba0fc480a0e5068a61f03b9aeede345c9fa0d2ce1adc82a3128026721bc76682
   .agents/skills/implement-vitreon/references/blind-review.md: sha256:0a43280bfd1ea4f086b4bb3d0fafd8b264001db9d5748dd84d4c819a0a065000
   .agents/skills/review-vitreon/SKILL.md: sha256:66d9b06cbf71861fb0ecc015559299d924a47980dc58f41a8883b9b82026aad7

@@ -2,12 +2,27 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import { test } from 'node:test';
 
 const repo = new URL('../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, repo), 'utf8');
 const markdownFiles = (directory: string) => globSync('**/*.md', { cwd: new URL(directory, repo) }).sort();
+
+test('queue pushes trigger the same CI as main while releases stay on main', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const branches: string[] = JSON.parse(ci.match(/^  push:\n    branches: (\[.*\])$/m)![1]);
+  const triggers = (ref: string) => branches.some(pattern => matchesGlob(ref, pattern));
+  assert.ok(triggers('main'));
+  assert.ok(triggers('mergify/merge-queue/main/pr-42'));
+  assert.ok(!triggers('codex/feature'));
+  assert.match(ci, /^  pull_request:$/m);
+  for (const job of ['harness', 'rust']) {
+    assert.ok(ci.includes(`  ${job}:\n    name: ${job}\n`));
+    assert.ok(read('.mergify.yml').includes(`check-success = @github-actions/${job}`));
+  }
+  assert.match(read('.github/workflows/release.yml'), /^  push:\n    branches: \[main\]$/m);
+});
 
 test('both client configurations call the shared startup hook', () => {
   const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.SessionStart[0].hooks;

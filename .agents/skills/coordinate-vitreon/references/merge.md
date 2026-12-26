@@ -12,7 +12,7 @@ node scripts/review-gate.mjs queue "$assignment_blob" "$head_sha" "$receipt_path
 
 The gate checks the receipt, latest PR CI and both jobs for this PR and SHA. It posts `vitreon-review` to the reviewed commit and requests the queue on the PR. Confirm that Mergify accepted the request in the PR timeline. A posted comment alone confirms only delivery. If the status arrived late, check it on the current SHA before retrying.
 
-Leave the branch untouched when only `main` advances. Mergify tests integration on temporary draft PRs when needed. Use GitHub notifications for failures. If a conflict or code change requires a new head, get fresh independent review and CI before resubmitting. For a transient failure, retry on the same approved SHA.
+Leave the branch untouched when only `main` advances. Mergify tests integration on temporary queue branches when needed. Use GitHub notifications for failures. If a conflict or code change requires a new head, get fresh independent review and CI before resubmitting. For a transient failure, retry on the same approved SHA.
 
 ## Merge manually
 
