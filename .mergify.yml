@@ -22,5 +22,10 @@ queue_rules:
       - base = main
       - head ~= ^codex/
       - -draft
+      # Recheck the current PR head after any wait. On the integration commit
+      # the same rule requires a push from Mergify to its queue branch.
+      - or:
+          - check-success = vitreon-review
+          - check-success = @github-actions/queue-source
       - check-success = @github-actions/harness
       - check-success = @github-actions/rust

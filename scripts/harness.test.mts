@@ -24,6 +24,20 @@ test('queue pushes trigger the same CI as main while releases stay on main', () 
   assert.match(read('.github/workflows/release.yml'), /^  push:\n    branches: \[main\]$/m);
 });
 
+test('queue entry rechecks review and accepts only bot pushes as integration builds', () => {
+  const rules = read('.mergify.yml');
+  const [commands, queue] = rules.split('queue_rules:');
+  assert.match(commands, /check-success = vitreon-review/);
+  assert.match(queue, /- or:\n\s+- check-success = vitreon-review\n\s+- check-success = @github-actions\/queue-source/);
+  const job = read('.github/workflows/ci.yml').split('  queue-source:\n')[1].split('\n  harness:')[0];
+  assert.ok(job.includes("github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mergify/merge-queue/') && github.event.deleted == false"));
+  const command = job.match(/^ +run: (test .*)$/m)![1];
+  for (const [actor, expected] of [['37929162', 0], ['1', 1]]) {
+    const result = spawnSync('sh', ['-c', command], { env: { GITHUB_ACTOR_ID: String(actor) } });
+    assert.equal(result.status, expected);
+  }
+});
+
 test('both client configurations call the shared startup hook', () => {
   const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.SessionStart[0].hooks;
   const codex = JSON.parse(read('.codex/hooks.json')).hooks.SessionStart[0].hooks;
