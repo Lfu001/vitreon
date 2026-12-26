@@ -13,7 +13,7 @@ For implementation, use a built-in subagent or a separate session. In the assign
 
 Manage task state, dependencies, assignments, handoffs, and merge decisions. Limit direct inspection to requirements, implementation handoffs, review status, candidate SHAs, and CI status. Delegate source and diff inspection, implementation, test execution, failure diagnosis, and conflict resolution.
 
-Read [review assignment](references/assignment.md) when preparing an implementation dispatch. Give the implementer the pinned assignment blob ID. Receive the PR number, candidate SHA, and passing review receipt once independent review and PR CI pass for that SHA. Use the [merge gate](references/merge.md) to verify the handoff, merge, and follow up on CI for `main`.
+Read [review assignment](references/assignment.md) when preparing an implementation dispatch. Give the implementer the pinned assignment blob ID. Receive the PR number, candidate SHA, and passing review receipt once independent review and PR CI pass for that SHA. Use the [merge gate](references/merge.md) to submit the reviewed head to Mergify and handle manual integrations. Follow up on CI for `main`.
 
 ## Receive worker results
 

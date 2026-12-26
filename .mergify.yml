@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://docs.mergify.com/mergify-configuration-schema.json
+merge_queue:
+  max_parallel_checks: 2
+  queue_controls_comment: false
+
+# Only the reviewed PR has this status. Temporary integration PRs run CI only.
+commands_restrictions:
+  queue: &reviewed
+    conditions:
+      - sender = Lfu001
+      - sender-permission >= write
+      - check-success = vitreon-review
+  requeue: *reviewed
+
+queue_rules:
+  - name: reviewed
+    merge_method: squash
+    batch_size: 1
+    queue_conditions:
+      - repository-full-name = Lfu001/vitreon
+      - head-repo-full-name = Lfu001/vitreon
+      - base = main
+      - head ~= ^codex/
+      - -draft
+      - check-success = @github-actions/harness
+      - check-success = @github-actions/rust

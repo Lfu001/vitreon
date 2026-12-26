@@ -41,16 +41,38 @@ function requirePassingCi(pr, headSha) {
   const { jobs } = githubJson(
     'api', `repos/{owner}/{repo}/actions/runs/${latest.id}/attempts/${latest.run_attempt}/jobs`,
   );
-  if (!jobs.some((job) => job.name === 'harness' && job.status === 'completed' && job.conclusion === 'success')) {
-    throw new Error('The harness job must pass in the successful CI run before merging.');
+  for (const name of ['harness', 'rust']) {
+    if (!jobs.some((job) => job.name === name && job.status === 'completed' && job.conclusion === 'success')) {
+      throw new Error(`The ${name} job must pass in the successful CI run before merging.`);
+    }
   }
+}
+
+function requestQueue(pr, headSha) {
+  const repo = 'Lfu001/vitreon';
+  const current = githubJson('api', `repos/{owner}/{repo}/pulls/${pr}`);
+  if (current.state !== 'open' || current.draft !== false ||
+      current.base.repo.full_name !== repo || current.base.ref !== 'main' ||
+      current.head.repo?.full_name !== repo || !current.head.ref.startsWith('codex/') ||
+      current.head.sha !== headSha || githubJson('api', 'user').login !== 'Lfu001') {
+    throw new Error('Only the owner can queue a reviewed, ready codex/ PR targeting Lfu001/vitreon main.');
+  }
+
+  // The command restriction reads the status on the current head, even if
+  // another commit arrived between inspecting the PR and posting the comment.
+  githubJson('api', `repos/${repo}/statuses/${headSha}`, '--method', 'POST',
+    '-f', 'state=success', '-f', 'context=vitreon-review', '-f', `description=Independent review passed for PR #${pr}`);
+  const comment = githubJson('api', `repos/${repo}/issues/${pr}/comments`, '--method', 'POST',
+    '-f', 'body=@mergifyio queue');
+  console.log(`Queue request posted. Check Mergify's response on ${comment.html_url}`);
 }
 
 try {
   const [command, assignmentBlob, headSha, inputPath, pr, ...extra] = process.argv.slice(2);
-  if (!['approve', 'check', 'merge'].includes(command) || !inputPath || extra.length ||
-      (command === 'merge' ? !/^[1-9]\d*$/.test(pr ?? '') : pr !== undefined)) {
-    throw new Error('Usage: review-gate.mjs approve|check <assignment-blob> <head-sha> <json-file>, or merge <assignment-blob> <head-sha> <receipt-file> <pr-number>.');
+  const integrate = ['queue', 'merge'].includes(command);
+  if ((!integrate && !['approve', 'check'].includes(command)) || !inputPath || extra.length ||
+      (integrate ? !/^[1-9]\d*$/.test(pr ?? '') : pr !== undefined)) {
+    throw new Error('Usage: review-gate.mjs approve|check <assignment-blob> <head-sha> <json-file>, or queue|merge <assignment-blob> <head-sha> <receipt-file> <pr-number>.');
   }
 
   const assignment = readReviewAssignment(process.cwd(), assignmentBlob, headSha);
@@ -62,8 +84,9 @@ try {
         input.baseSha !== assignment.baseSha || input.headSha !== headSha) {
       throw new Error('A passing review receipt for this assignment, base, and candidate is required.');
     }
+    if (integrate) requirePassingCi(pr, headSha);
+    if (command === 'queue') requestQueue(pr, headSha);
     if (command === 'merge') {
-      requirePassingCi(pr, headSha);
       const current = githubJson('pr', 'view', pr, '--json', 'baseRefName,baseRefOid,headRefOid');
       if (current.baseRefName !== 'main' || current.headRefOid !== headSha) {
         throw new Error('The PR must target main and match the reviewed commit.');
