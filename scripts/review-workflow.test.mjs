@@ -105,6 +105,13 @@ if (args[0] === 'pr' && args[1] === 'view') {
   console.log(process.env.TEST_RUNS);
 } else if (args[0] === 'api' && args[1].endsWith('/jobs')) {
   console.log(process.env.TEST_JOBS);
+} else if (args[0] === 'api' && args[1].endsWith('/pulls/123')) {
+  console.log(process.env.TEST_PULL);
+} else if (args[0] === 'api' && args[1] === 'user') {
+  console.log(JSON.stringify({ login: process.env.TEST_OWNER }));
+} else if (args[0] === 'api' && args.includes('POST')) {
+  if (args[1].includes('/statuses/') && process.env.TEST_DENIED) process.exitCode = 1;
+  console.log('{}');
 } else if (args[0] !== 'pr' || args[1] !== 'merge') {
   process.exitCode = 1;
 }
@@ -115,13 +122,23 @@ if (args[0] === 'pr' && args[1] === 'view') {
     head_sha: headSha, pull_requests: [{ number: 123 }], status: 'completed', conclusion: 'success',
   };
   const harness = { name: 'harness', status: 'completed', conclusion: 'success' };
-  const merge = (overrides, receipt = 'receipt.json') => run(
-    'review-gate.mjs', ['merge', assignmentBlob, headSha, receipt, '123'],
+  const rust = { ...harness, name: 'rust' };
+  const repo = { full_name: 'Lfu001/vitreon' };
+  const pull = {
+    state: 'open', draft: false,
+    base: { ref: 'main', sha: newerSha, repo },
+    head: { ref: 'feature', sha: headSha, repo },
+  };
+  const integrate = (command, overrides, receipt = 'receipt.json') => run(
+    'review-gate.mjs', [command, assignmentBlob, headSha, receipt, '123'],
     { env: { ...process.env, PATH: cwd + delimiter + process.env.PATH,
       TEST_BASE: baseSha, TEST_HEAD: headSha,
       TEST_RUNS: JSON.stringify({ workflow_runs: [ci] }),
-      TEST_JOBS: JSON.stringify({ jobs: [harness] }), ...overrides } },
+      TEST_JOBS: JSON.stringify({ jobs: [harness, rust] }),
+      TEST_PULL: JSON.stringify(pull), TEST_OWNER: 'Lfu001', ...overrides } },
   );
+  const merge = (overrides, receipt) => integrate('merge', overrides, receipt);
+  const queue = (overrides, receipt) => integrate('queue', overrides, receipt);
   const log = join(cwd, 'gh.jsonl');
   assert.notEqual(merge({}, 'missing.json').status, 0);
   assert.equal(existsSync(log), false);
@@ -144,6 +161,39 @@ if (args[0] === 'pr' && args[1] === 'view') {
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stderr, /harness job must pass/);
   }
+  assert.notEqual(queue({}, 'missing.json').status, 0);
+  assert.notEqual(queue({ TEST_OWNER: 'other' }).status, 0);
+  assert.notEqual(queue({ TEST_RUNS: JSON.stringify({ workflow_runs: [] }) }).status, 0);
+  for (const jobs of [[rust], [harness], [harness, { ...rust, conclusion: 'skipped' }]]) {
+    assert.notEqual(queue({ TEST_JOBS: JSON.stringify({ jobs }) }).status, 0);
+  }
+  for (const change of [
+    { draft: true }, { state: 'closed' },
+    { head: { ...pull.head, sha: newerSha } },
+    { head: { ...pull.head, ref: 'release-plz-main' } },
+    { head: { ...pull.head, ref: 'mergify/merge-queue/main/pr-123' } },
+    { head: { ...pull.head, ref: '' } },
+    { head: { ...pull.head, repo: { full_name: 'other/vitreon' } } },
+    { base: { ...pull.base, repo: { full_name: 'other/vitreon' } } },
+    { base: { ...pull.base, ref: 'other' } },
+  ]) {
+    assert.notEqual(queue({ TEST_PULL: JSON.stringify({ ...pull, ...change }) }).status, 0);
+  }
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /"merge"|"POST"/);
+  assert.notEqual(queue({ TEST_DENIED: 'yes' }).status, 0);
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /@mergifyio/);
+
+  // The reviewed head can queue after main advances, but cannot merge directly.
+  for (const ref of ['feature', 'feature/catalog', 'automation/fix-index']) {
+    const queued = queue({ TEST_PULL: JSON.stringify({ ...pull, head: { ...pull.head, ref } }) });
+    assert.equal(queued.status, 0, queued.stderr);
+  }
+  const writes = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).slice(-2);
+  assert.deepEqual(writes, [
+    ['api', `repos/Lfu001/vitreon/statuses/${headSha}`, '--method', 'POST',
+      '-f', 'state=success', '-f', 'context=vitreon-review', '-f', 'description=Independent review passed for PR #123'],
+    ['api', 'repos/Lfu001/vitreon/issues/123/comments', '--method', 'POST', '-f', 'body=@mergifyio queue'],
+  ]);
   assert.doesNotMatch(readFileSync(log, 'utf8'), /"merge"/);
 
   const accepted = merge({});

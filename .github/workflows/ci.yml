@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["main", "mergify/merge-queue/**"]
   pull_request:
 
 concurrency:
@@ -10,6 +10,15 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Integration commits have no review status. Only accept the queue bot's pushes.
+  queue-source:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mergify/merge-queue/') && github.event.deleted == false
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify the original actor is mergify[bot]
+        run: test "$GITHUB_ACTOR_ID" = 37929162
+
   harness:
     name: harness
     runs-on: ubuntu-latest

@@ -2,12 +2,43 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import { test } from 'node:test';
 
 const repo = new URL('../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, repo), 'utf8');
 const markdownFiles = (directory: string) => globSync('**/*.md', { cwd: new URL(directory, repo) }).sort();
+
+test('queue pushes trigger the same CI as main while releases stay on main', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const branches: string[] = JSON.parse(ci.match(/^  push:\n    branches: (\[.*\])$/m)![1]);
+  const triggers = (ref: string) => branches.some(pattern => matchesGlob(ref, pattern));
+  assert.ok(triggers('main'));
+  assert.ok(triggers('mergify/merge-queue/main/pr-42'));
+  assert.ok(!triggers('feature/change'));
+  assert.match(ci, /^  pull_request:$/m);
+  for (const job of ['harness', 'rust']) {
+    assert.ok(ci.includes(`  ${job}:\n    name: ${job}\n`));
+    assert.ok(read('.mergify.yml').includes(`check-success = @github-actions/${job}`));
+  }
+  assert.match(read('.github/workflows/release.yml'), /^  push:\n    branches: \[main\]$/m);
+});
+
+test('queue entry rechecks review and accepts only bot pushes as integration builds', () => {
+  const rules = read('.mergify.yml');
+  const [commands, queue] = rules.split('queue_rules:');
+  assert.match(commands, /check-success = vitreon-review/);
+  const branchFilters = queue.split('\n').map(line => line.trim()).filter(line => /^- -?head /.test(line));
+  assert.deepEqual(branchFilters, ['- -head ~= ^release-plz-', '- -head ~= ^mergify/merge-queue/']);
+  assert.match(queue, /- or:\n\s+- check-success = vitreon-review\n\s+- check-success = @github-actions\/queue-source/);
+  const job = read('.github/workflows/ci.yml').split('  queue-source:\n')[1].split('\n  harness:')[0];
+  assert.ok(job.includes("github.event_name == 'push' && startsWith(github.ref, 'refs/heads/mergify/merge-queue/') && github.event.deleted == false"));
+  const command = job.match(/^ +run: (test .*)$/m)![1];
+  for (const [actor, expected] of [['37929162', 0], ['1', 1]]) {
+    const result = spawnSync('sh', ['-c', command], { env: { GITHUB_ACTOR_ID: String(actor) } });
+    assert.equal(result.status, expected);
+  }
+});
 
 test('both client configurations call the shared startup hook', () => {
   const source = JSON.parse(read('.apm/hooks/hooks.json')).hooks.SessionStart[0].hooks;
