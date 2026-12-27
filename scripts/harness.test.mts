@@ -19,9 +19,18 @@ test('queue pushes trigger the same CI as main while releases stay on main', () 
   assert.match(ci, /^  pull_request:$/m);
   for (const job of ['harness', 'rust']) {
     assert.ok(ci.includes(`  ${job}:\n    name: ${job}\n`));
-    assert.ok(read('.mergify.yml').includes(`check-success = @github-actions/${job}`));
   }
   assert.match(read('.github/workflows/release.yml'), /^  push:\n    branches: \[main\]$/m);
+});
+
+test('queue admission and merge share both mandatory CI checks', () => {
+  const queue = read('.mergify.yml').split('queue_rules:')[1];
+  const shared = queue.match(/^    queue_conditions: &([\w-]+)\n((?:      .*\n)+)    merge_conditions: \*\1$/m);
+  assert.ok(shared, 'merge_conditions must reuse the queue_conditions list');
+  const conditions = shared[2].split('\n');
+  for (const job of ['harness', 'rust']) {
+    assert.ok(conditions.includes(`      - check-success = @github-actions/${job}`), job);
+  }
 });
 
 test('queue entry rechecks review and accepts only bot pushes as integration builds', () => {
