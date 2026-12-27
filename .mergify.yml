@@ -16,7 +16,7 @@ queue_rules:
   - name: reviewed
     merge_method: squash
     batch_size: 1
-    queue_conditions:
+    queue_conditions: &required_checks
       - repository-full-name = Lfu001/vitreon
       - head-repo-full-name = Lfu001/vitreon
       - base = main
@@ -30,3 +30,4 @@ queue_rules:
           - check-success = @github-actions/queue-source
       - check-success = @github-actions/harness
       - check-success = @github-actions/rust
+    merge_conditions: *required_checks
