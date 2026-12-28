@@ -53,6 +53,13 @@ jobs:
         env:
           APPROVED_SHA: ${{ inputs.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # Package the exact-version dependencies together under the seven-day age policy.
+      - name: Publish the alpha workspace
+        run: cargo publish --locked --workspace --exclude vitreon-acceptance-tests --registry crates-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
