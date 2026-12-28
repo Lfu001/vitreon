@@ -1,5 +1,9 @@
 # Vitreon
 
+[![Vitreon on crates.io](https://img.shields.io/crates/v/vitreon)](https://crates.io/crates/vitreon)
+[![API documentation on docs.rs](https://img.shields.io/docsrs/vitreon?label=docs.rs)](https://docs.rs/vitreon/latest/vitreon/)
+[![CI on main](https://img.shields.io/github/actions/workflow/status/Lfu001/vitreon/ci.yml?branch=main&label=CI)](https://github.com/Lfu001/vitreon/actions/workflows/ci.yml?query=branch%3Amain)
+
 Vitreon is an embedded relational database for Rust. Store application data in a local directory or run tests against a fresh in-memory database. Both use the same Rust schema, typed queries and serializable transactions.
 
 Define tables as structs and build queries from their columns. For example, a stock lookup can return just the quantity as an `i64`, or a pair of values when you select both the SKU and the quantity. Prepare a query once and bind different inputs on each use.
